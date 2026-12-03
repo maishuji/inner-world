@@ -2,7 +2,7 @@
 
 ## Getting Started
 
-Start with the [POC requirements](docs/prd/poc.md) and walk through the acceptance scenario. This repository contains the design, not a runnable application.
+From the repository root on Linux, run `cargo run --locked -- /path/to/notes` (or omit the folder and choose one in the window). Search for a phrase in a Markdown note, add a theme manually, then restart and search for the theme. Use synthetic notes for the first walkthrough.
 
 ## Overview
 
@@ -10,15 +10,17 @@ A personal Rust desktop library for answering “Have I explored this before?”
 
 ## Installation
 
-There is no release or installer yet. The initial target is one Linux laptop. No database server is planned.
+Build from source with Rust 1.89 or newer, Cargo, pkg-config and GTK 4 development files. The build was tested with Rust 1.90 and GTK 4.8 on Linux. A desktop display is needed to open the window. No installer or database server is required.
 
 ## Usage
 
-Planned: open a folder of Markdown notes, pick a note, preview an excerpt, ask for themes, and keep only useful labels. Reading and searching should not require an account.
+Open a folder and select a result to read its source. Search matches titles, text and accepted themes. Use **Ajouter des thèmes manuellement…**, enter one per line and confirm. Notes are not modified. Assignments live in the user data directory under `carnet-echo/themes.json`, keyed by source path and content fingerprint. Moving or editing a note invalidates the association.
+
+Remote suggestions are disabled: the installed Codex CLI can authenticate with ChatGPT, but the prototype has no verified tool-free invocation. No excerpt is sent. See the [POC requirements](docs/prd/poc.md) for the intended review workflow.
 
 ## Development / Testing
 
-See the [architecture and implementation sequence](docs/architecture/poc.md) for boundaries, tests and open choices. No build or test suite exists yet.
+See the [architecture and implementation sequence](docs/architecture/poc.md) for boundaries, tests and open choices. Run `cargo test --locked`, `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings`. For core-only tests without GTK, run `cargo test --locked --no-default-features`.
 
 ## Contributing
 
