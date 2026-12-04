@@ -96,16 +96,22 @@ impl Ui {
                     "Le dossier d’état doit être hors de la bibliothèque.",
                 ));
             }
-            std::fs::create_dir_all(&state)?;
             let state = state.join("themes.json");
-            let (notes, warnings) = library::load(&root)?;
-            let mut entries = Vec::new();
-            for note in notes {
-                entries.push(Entry {
-                    tags: library::themes(&state, &note)?,
-                    note,
-                });
-            }
+            let (notes, mut warnings) = library::load(&root)?;
+            let tags = match library::themes_for_notes(&state, &notes) {
+                Ok(tags) => tags,
+                Err(err) => {
+                    warnings.push(format!(
+                        "Thèmes indisponibles : {err}. Les notes restent consultables ; le fichier de thèmes n’a pas été modifié."
+                    ));
+                    vec![Vec::new(); notes.len()]
+                }
+            };
+            let entries = notes
+                .into_iter()
+                .zip(tags)
+                .map(|(note, tags)| Entry { note, tags })
+                .collect();
             Ok((state, entries, warnings))
         })();
         match result {
@@ -463,5 +469,39 @@ mod gtk_tests {
         }
         assert_eq!(std::fs::read_to_string(file).unwrap(), original);
         reopened.win.close();
+
+        let state = reopened.data_dir.join("themes.json");
+        std::fs::write(&state, b"invalid metadata").unwrap();
+        let degraded = build(
+            &app,
+            Some(&notes),
+            reopened.data_dir.clone(),
+            synthetic_provider,
+        );
+        let warning = wait_dialog("Information");
+        warning.response(gtk::ResponseType::Close);
+        degraded.query.set_text("basilic");
+        degraded.refresh();
+        assert_eq!(
+            text(&degraded.source),
+            original,
+            "metadata must not block reading"
+        );
+        assert_eq!(degraded.accepted.text(), "Thèmes acceptés : ");
+
+        degraded.review(degraded.selected().unwrap(), vec!["Jardinage".into()]);
+        let review = wait_dialog("Valider les suggestions");
+        review.response(gtk::ResponseType::Accept);
+        assert!(review
+            .title()
+            .unwrap()
+            .starts_with("Échec de l’enregistrement"));
+        assert_eq!(std::fs::read(state).unwrap(), b"invalid metadata");
+        assert_eq!(
+            std::fs::read_to_string(notes.join("potager.md")).unwrap(),
+            original
+        );
+        review.response(gtk::ResponseType::Cancel);
+        degraded.win.close();
     }
 }

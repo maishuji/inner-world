@@ -201,11 +201,24 @@ fn read_state(path: &Path) -> io::Result<Assignments> {
 
 /// Return approved themes for this exact path and body snapshot.
 pub fn themes(state: &Path, note: &Note) -> io::Result<Vec<String>> {
-    Ok(read_state(state)?
-        .remove(&note.path)
-        .filter(|(digest, _)| *digest == fingerprint(&note.body))
-        .map(|(_, tags)| tags)
+    Ok(themes_for_notes(state, std::slice::from_ref(note))?
+        .pop()
         .unwrap_or_default())
+}
+
+/// Load annotations once and return the approved themes in note order.
+pub fn themes_for_notes(state: &Path, notes: &[Note]) -> io::Result<Vec<Vec<String>>> {
+    let assignments = read_state(state)?;
+    Ok(notes
+        .iter()
+        .map(|note| {
+            assignments
+                .get(&note.path)
+                .filter(|(digest, _)| *digest == fingerprint(&note.body))
+                .map(|(_, tags)| tags.clone())
+                .unwrap_or_default()
+        })
+        .collect())
 }
 
 /// Merge this assignment and atomically replace the state file on Linux.

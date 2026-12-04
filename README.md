@@ -14,7 +14,7 @@ Build from source with Rust 1.89 or newer, Cargo, pkg-config and GTK 4 developme
 
 ## Usage
 
-Open a folder and select a result to read its source. Search matches titles, text and accepted themes. Use **Ajouter des thèmes manuellement…**, enter one per line and confirm. Notes are not modified. Assignments live in the user data directory under `carnet-echo/themes.json`, keyed by source path and content fingerprint. Moving or editing a note invalidates the association.
+Open a folder and select a result to read its source. Search matches titles, text and accepted themes. Use **Ajouter des thèmes manuellement…**, enter one per line and confirm. Notes are not modified. Assignments live in the user data directory under `carnet-echo/themes.json`, keyed by source path and content fingerprint. Moving or editing a note invalidates the association. If the theme file cannot be read, Carnet Echo warns you and keeps note browsing and text search available without it. It does not overwrite unreadable metadata.
 
 For remote suggestions, select text and choose **Proposer des thèmes…**. The preview starts with the selection, or empty if nothing is selected. Confirm only the text you want to send. This requires Linux Bubblewrap at `/usr/bin/bwrap`, the pinned Codex CLI 0.173.0 installation, a compatible file-backed ChatGPT login, and Internet access. There is no API-key fallback. See the [isolation and validation notes](docs/architecture/poc.md) for what is and is not isolated.
 
