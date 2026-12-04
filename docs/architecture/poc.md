@@ -26,6 +26,7 @@ A previous standalone experiment used Codex CLI 0.173.0 with ChatGPT authenticat
 
 - [Local files and separate ownership](../adr/0001-local-library.md)
 - [User-reviewed subscription-backed suggestions](../adr/0002-suggestion-boundary.md)
+- [GTK 4 for the Linux POC](../adr/0003-desktop-ui.md)
 
 Implementation checkpoint: GTK 4 hosts the French desktop UI; the local JSON file records approved labels against absolute path and SHA-256 of source content. Changed or renamed files do not silently inherit labels. Search and manual tagging are available without Codex. The CLI runs in a Bubblewrap filesystem namespace without the host home, repository, or user configuration. The approved excerpt is passed on stdin. The worker sees a pinned native binary, DNS configuration, CA bundle, isolated temporary files, and a read-only staged ChatGPT login without API key or usable refresh token. Authentication is not written back. An expired login, incompatible binary or unavailable sandbox fails closed. This is not a network sandbox: shared networking can reach localhost and abstract sockets. Do not rely on this boundary if private notes are exposed by a reachable service.
 
