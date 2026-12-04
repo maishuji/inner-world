@@ -63,6 +63,46 @@ struct Entry {
     note: Note,
     tags: Vec<String>,
 }
+#[derive(Default)]
+struct SearchMatch {
+    title: bool,
+    body: bool,
+    theme: bool,
+}
+
+impl SearchMatch {
+    fn for_entry(entry: &Entry, query: &str, include_themes: bool) -> Self {
+        if query.is_empty() {
+            return Self::default();
+        }
+        Self {
+            title: entry.note.title.to_lowercase().contains(query),
+            body: entry.note.body.to_lowercase().contains(query),
+            theme: include_themes
+                && entry
+                    .tags
+                    .iter()
+                    .any(|tag| tag.to_lowercase().contains(query)),
+        }
+    }
+
+    fn found(&self) -> bool {
+        self.title || self.body || self.theme
+    }
+
+    fn description(&self) -> String {
+        [
+            (self.title, "titre"),
+            (self.body, "texte"),
+            (self.theme, "thème accepté"),
+        ]
+        .into_iter()
+        .filter_map(|(matched, label)| matched.then_some(label))
+        .collect::<Vec<_>>()
+        .join(", ")
+    }
+}
+
 type Suggest = fn(&str, &AtomicBool) -> Result<Vec<String>, String>;
 
 struct Ui {
@@ -71,6 +111,8 @@ struct Ui {
     win: gtk::ApplicationWindow,
     list: gtk::ListBox,
     query: gtk::SearchEntry,
+    include_themes: gtk::CheckButton,
+    result_count: gtk::Label,
     source: gtk::TextView,
     rendered: gtk::TextView,
     reading_modes: gtk::Stack,
@@ -155,13 +197,11 @@ impl Ui {
         let q = self.query.text().trim().to_lowercase();
         let mut previous_group = None;
         for (i, e) in self.entries.borrow().iter().enumerate() {
-            if e.note.title.to_lowercase().contains(&q)
-                || e.note.body.to_lowercase().contains(&q)
-                || e.tags.iter().any(|t| t.to_lowercase().contains(&q))
-            {
+            let matched = SearchMatch::for_entry(e, &q, self.include_themes.is_active());
+            if q.is_empty() || matched.found() {
                 self.visible.borrow_mut().push(i);
                 let row = gtk::ListBoxRow::new();
-                row.set_child(Some(&session_card(e)));
+                row.set_child(Some(&session_card(e, &matched)));
                 self.list.append(&row);
                 let dated = e.date.is_some();
                 if previous_group != Some(dated) {
@@ -175,6 +215,13 @@ impl Ui {
                 }
             }
         }
+        let count = self.visible.borrow().len();
+        self.result_count.set_visible(!q.is_empty());
+        self.result_count.set_text(&match count {
+            0 => "Aucune session trouvée".into(),
+            1 => "1 session trouvée".into(),
+            _ => format!("{count} sessions trouvées"),
+        });
         self.list.select_row(self.list.row_at_index(0).as_ref());
         self.detail();
     }
@@ -566,7 +613,7 @@ fn card_label(value: &str, lines: i32) -> gtk::Label {
     label
 }
 
-fn session_card(entry: &Entry) -> gtk::Box {
+fn session_card(entry: &Entry, matched: &SearchMatch) -> gtk::Box {
     let card = gtk::Box::new(gtk::Orientation::Vertical, 4);
     card.add_css_class("session-card");
     let title = card_label(&entry.note.title, 2);
@@ -590,6 +637,11 @@ fn session_card(entry: &Entry) -> gtk::Box {
         &entry.preview
     };
     card.append(&card_label(snippet, 3));
+    if matched.found() {
+        let reason = card_label(&format!("Trouvé dans : {}", matched.description()), 2);
+        reason.add_css_class("dim-label");
+        card.append(&reason);
+    }
     card
 }
 
@@ -613,6 +665,8 @@ fn build(
         win,
         list: gtk::ListBox::new(),
         query: gtk::SearchEntry::new(),
+        include_themes: gtk::CheckButton::with_label("Inclure les thèmes acceptés"),
+        result_count: gtk::Label::new(None),
         source: editor("", false),
         rendered: editor("", false),
         reading_modes: gtk::Stack::new(),
@@ -622,12 +676,18 @@ fn build(
         visible: Default::default(),
         state: Default::default(),
     });
-    ui.query.set_property(
-        "placeholder-text",
-        "Rechercher dans les notes et les thèmes acceptés",
-    );
+    ui.query
+        .set_property("placeholder-text", "Rechercher une session…");
     layout.append(&open);
-    layout.append(&ui.query);
+    let search = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    ui.query.set_hexpand(true);
+    ui.include_themes.set_active(true);
+    search.append(&ui.query);
+    search.append(&ui.include_themes);
+    layout.append(&search);
+    ui.result_count.set_visible(false);
+    ui.result_count.set_xalign(0.0);
+    layout.append(&ui.result_count);
     ui.list.add_css_class("session-list");
     let cards = scroll(&ui.list);
     cards.set_hscrollbar_policy(gtk::PolicyType::Never);
@@ -673,6 +733,8 @@ fn build(
     ui.detail();
     let u = ui.clone();
     ui.query.connect_search_changed(move |_| u.refresh());
+    let u = ui.clone();
+    ui.include_themes.connect_toggled(move |_| u.refresh());
     let u = ui.clone();
     ui.list.connect_row_selected(move |_, _| u.detail());
     let u = ui.clone();
@@ -944,6 +1006,16 @@ mod gtk_tests {
             reopened.accepted.text(),
             format!("Thèmes acceptés : {APPROVED_THEME}")
         );
+        let row = reopened.list.row_at_index(0).unwrap();
+        let card = row.child().unwrap().downcast::<gtk::Box>().unwrap();
+        let reason = card.last_child().unwrap().downcast::<gtk::Label>().unwrap();
+        assert_eq!(reason.text(), "Trouvé dans : thème accepté");
+        reopened.include_themes.set_active(false);
+        assert!(reopened.selected().is_none());
+        assert_eq!(reopened.result_count.text(), "Aucune session trouvée");
+        assert_eq!(reopened.query.text(), APPROVED_THEME);
+        reopened.include_themes.set_active(true);
+        assert_eq!(text(&reopened.source), original);
         for rejected in ["À écarter", "Potager"] {
             reopened.query.set_text(rejected);
             reopened.refresh();
