@@ -56,6 +56,7 @@ fn message(parent: &gtk::ApplicationWindow, value: &str) {
 }
 
 struct Entry {
+    date: Option<chrono::NaiveDate>,
     note: Note,
     tags: Vec<String>,
 }
@@ -107,11 +108,17 @@ impl Ui {
                     vec![Vec::new(); notes.len()]
                 }
             };
-            let entries = notes
+            let mut entries: Vec<_> = notes
                 .into_iter()
                 .zip(tags)
-                .map(|(note, tags)| Entry { note, tags })
+                .map(|(note, tags)| Entry {
+                    date: carnet_echo::chronology::session_date(&note.body),
+                    note,
+                    tags,
+                })
                 .collect();
+            // Stable ties retain the library's path order.
+            entries.sort_by_key(|entry| std::cmp::Reverse(entry.date));
             Ok((state, entries, warnings))
         })();
         match result {
@@ -140,13 +147,30 @@ impl Ui {
         }
         self.visible.borrow_mut().clear();
         let q = self.query.text().trim().to_lowercase();
+        let mut previous_group = None;
         for (i, e) in self.entries.borrow().iter().enumerate() {
             if e.note.title.to_lowercase().contains(&q)
                 || e.note.body.to_lowercase().contains(&q)
                 || e.tags.iter().any(|t| t.to_lowercase().contains(&q))
             {
                 self.visible.borrow_mut().push(i);
-                self.list.append(&gtk::Label::new(Some(&e.note.title)));
+                let row = gtk::ListBoxRow::new();
+                let title = match e.date {
+                    Some(date) => format!("{date} — {}", e.note.title),
+                    None => e.note.title.clone(),
+                };
+                row.set_child(Some(&gtk::Label::new(Some(&title))));
+                self.list.append(&row);
+                let dated = e.date.is_some();
+                if previous_group != Some(dated) {
+                    let group = if dated {
+                        "Sessions datées"
+                    } else {
+                        "Sessions sans date"
+                    };
+                    row.set_header(Some(&gtk::Label::new(Some(group))));
+                    previous_group = Some(dated);
+                }
             }
         }
         self.list.select_row(self.list.row_at_index(0).as_ref());
@@ -466,6 +490,38 @@ mod gtk_tests {
         reopened.win.close();
     }
 
+    fn check_chronology(app: &gtk::Application) {
+        let tmp = tempfile::tempdir().unwrap();
+        let notes = tmp.path().join("notes");
+        std::fs::create_dir(&notes).unwrap();
+        for (file, body) in [
+            ("a.md", "---\ndate: 2020-01-02\n---\n# Ancienne"),
+            ("b.md", "# Inconnue\nUn mot distinctif."),
+            ("c.md", "---\ndate: 2024-01-02\n---\n# Récente"),
+        ] {
+            std::fs::write(notes.join(file), body).unwrap();
+        }
+        let ui = build(
+            app,
+            Some(&notes),
+            tmp.path().join("state"),
+            synthetic_provider,
+        );
+        let titles: Vec<_> = ui
+            .entries
+            .borrow()
+            .iter()
+            .map(|e| e.note.title.clone())
+            .collect();
+        assert_eq!(titles, ["Récente", "Ancienne", "Inconnue"]);
+        assert!(ui.list.row_at_index(2).unwrap().header().is_some());
+        ui.query.set_text("distinctif");
+        ui.refresh();
+        assert_eq!(ui.list.row_at_index(1), None);
+        assert!(text(&ui.source).contains("mot distinctif"));
+        ui.win.close();
+    }
+
     const RESTART_TEST_ROOT: &str = "CARNET_ECHO_GTK_RESTART_FIXTURE";
     const APPROVED_THEME: &str = "Plantes aromatiques";
 
@@ -584,6 +640,7 @@ mod gtk_tests {
         );
         review.response(gtk::ResponseType::Cancel);
         degraded.win.close();
+        check_chronology(&app);
 
         if std::env::var("CARNET_ECHO_LIVE_GUI").as_deref() == Ok("1") {
             live_review(&app);
