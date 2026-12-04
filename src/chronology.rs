@@ -15,18 +15,19 @@ pub fn session_date(body: &str) -> Option<NaiveDate> {
             if date.is_some() {
                 return None;
             }
-            let raw = value.trim();
-            if raw.len() != 10 || raw.as_bytes()[..4] == *b"0000" {
-                return None;
-            }
-            let parsed = NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok()?;
-            if parsed.format("%Y-%m-%d").to_string() != raw {
-                return None;
-            }
-            date = Some(parsed);
+            date = Some(parse_date(value.trim())?);
         }
     }
     None
+}
+
+/// Parse an exact calendar date in YYYY-MM-DD format (years 0001–9999).
+pub fn parse_date(raw: &str) -> Option<NaiveDate> {
+    if raw.len() != 10 || raw.as_bytes()[..4] == *b"0000" {
+        return None;
+    }
+    let parsed = NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok()?;
+    (parsed.format("%Y-%m-%d").to_string() == raw).then_some(parsed)
 }
 
 #[cfg(test)]

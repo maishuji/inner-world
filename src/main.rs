@@ -202,6 +202,89 @@ impl Ui {
         self.suggest
             .set_sensitive(passage.is_some_and(|p| !p.trim().is_empty()));
     }
+    fn show_statistics(self: &Rc<Self>) {
+        let d = dialog(&self.win, "Statistiques de la bibliothèque");
+        let area = d.content_area();
+        let from = gtk::Entry::new();
+        let to = gtk::Entry::new();
+        for (entry, label) in [
+            (&from, "Depuis (AAAA-MM-JJ)"),
+            (&to, "Jusqu’au (AAAA-MM-JJ)"),
+        ] {
+            let caption = gtk::Label::new(Some(label));
+            caption.set_mnemonic_widget(Some(entry));
+            area.append(&caption);
+            area.append(entry);
+        }
+        area.append(&gtk::Label::new(Some(
+            "Bornes incluses. Sans période, les sessions non datées sont incluses.",
+        )));
+        let results = editor("", false);
+        let window = scroll(&results);
+        window.set_min_content_height(180);
+        area.append(&window);
+        let update = {
+            let ui = self.clone();
+            let (from, to) = (from.downgrade(), to.downgrade());
+            move || {
+                let (Some(from), Some(to)) = (from.upgrade(), to.upgrade()) else {
+                    return;
+                };
+                results
+                    .buffer()
+                    .set_text(&ui.statistics_text(&from.text(), &to.text()));
+            }
+        };
+        update();
+        let refresh = update.clone();
+        from.connect_changed(move |_| refresh());
+        to.connect_changed(move |_| update());
+        d.add_button("Fermer", gtk::ResponseType::Close);
+        d.connect_response(|d, _| d.close());
+        d.present();
+    }
+
+    fn statistics_text(&self, from: &str, to: &str) -> String {
+        use std::fmt::Write;
+        let parse = |s: &str| {
+            if s.trim().is_empty() {
+                Some(None)
+            } else {
+                carnet_echo::chronology::parse_date(s.trim()).map(Some)
+            }
+        };
+        let (Some(from), Some(to)) = (parse(from), parse(to)) else {
+            return "Saisissez des dates valides au format AAAA-MM-JJ.".into();
+        };
+        if from.zip(to).is_some_and(|(f, t)| f > t) {
+            return "La date de début doit précéder ou égaler la date de fin.".into();
+        }
+        let entries = self.entries.borrow();
+        let stats = carnet_echo::statistics::summarize(
+            entries.iter().map(|e| (e.date, e.tags.as_slice())),
+            from,
+            to,
+        );
+        let mut text = format!(
+            "Sessions : {} (sans date : {})\n\nChaque session compte une fois par thème accepté.\n",
+            stats.sessions, stats.undated
+        );
+        let mut rows: Vec<_> = stats.themes.into_iter().collect();
+        rows.sort_by(|(a, x), (b, y)| y.sessions.cmp(&x.sessions).then_with(|| a.cmp(b)));
+        for (theme, counts) in rows {
+            let latest = counts
+                .latest
+                .map(|d| d.to_string())
+                .unwrap_or_else(|| "inconnue".into());
+            let _ = writeln!(
+                text,
+                "{theme} — {} · dernière date : {latest}",
+                counts.sessions
+            );
+        }
+        text
+    }
+
     fn preview(self: &Rc<Self>, i: usize) {
         let d = dialog(&self.win, "Vérifier le texte à envoyer à Codex");
         d.content_area().append(&gtk::Label::new(Some(
@@ -346,6 +429,10 @@ fn build(
             u.review(i, Vec::new());
         }
     });
+    let stats = gtk::Button::with_label("Statistiques…");
+    layout.append(&stats);
+    let u = ui.clone();
+    stats.connect_clicked(move |_| u.show_statistics());
     ui.win.set_child(Some(&layout));
     ui.detail();
     let u = ui.clone();
@@ -519,6 +606,15 @@ mod gtk_tests {
         ui.refresh();
         assert_eq!(ui.list.row_at_index(1), None);
         assert!(text(&ui.source).contains("mot distinctif"));
+        assert!(ui
+            .statistics_text("", "")
+            .contains("Sessions : 3 (sans date : 1)"));
+        assert!(ui
+            .statistics_text("2021-01-01", "")
+            .contains("Sessions : 1 (sans date : 0)"));
+        assert!(ui
+            .statistics_text("2024-01-02", "2020-01-02")
+            .contains("date de début"));
         ui.win.close();
     }
 
