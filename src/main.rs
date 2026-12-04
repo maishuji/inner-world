@@ -287,9 +287,11 @@ impl Ui {
 
     fn preview(self: &Rc<Self>, i: usize) {
         let d = dialog(&self.win, "Vérifier le texte à envoyer à Codex");
-        d.content_area().append(&gtk::Label::new(Some(
-            "Seul cet extrait de vos notes sera fourni à Codex via Internet. Vérifiez-le avant de confirmer.",
-        )));
+        let instructions = gtk::Label::new(Some(
+            "Sélectionnez un passage dans la note ou collez-le ci-dessous. Seul le texte affiché sera envoyé à Codex via Internet.",
+        ));
+        instructions.set_wrap(true);
+        d.content_area().append(&instructions);
         let b = self.source.buffer();
         let excerpt = b
             .selection_bounds()
@@ -298,13 +300,26 @@ impl Ui {
         let v = editor(&excerpt, true);
         d.content_area().append(&scroll(&v));
         d.add_button("Annuler", gtk::ResponseType::Cancel);
-        d.add_button("Confirmer l’envoi", gtk::ResponseType::Accept);
+        let confirm = d.add_button("Confirmer l’envoi", gtk::ResponseType::Accept);
+        confirm.set_sensitive(!excerpt.trim().is_empty());
+        let button = confirm.downgrade();
+        v.buffer().connect_changed(move |buffer| {
+            if let Some(button) = button.upgrade() {
+                let content = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+                button.set_sensitive(!content.trim().is_empty());
+            }
+        });
         let ui = self.clone();
         d.connect_response(move |d, r| {
-            let input = text(&v);
-            d.close();
-            if r == gtk::ResponseType::Accept && !input.trim().is_empty() {
+            if r == gtk::ResponseType::Accept {
+                let input = text(&v);
+                if input.trim().is_empty() {
+                    return;
+                }
+                d.close();
                 ui.request(i, input);
+            } else {
+                d.close();
             }
         });
         d.present();
@@ -689,7 +704,23 @@ mod gtk_tests {
         let ui = build(&app, Some(&notes), data.clone(), synthetic_provider);
         ui.suggest.emit_clicked();
         let preview = wait_dialog("Vérifier le texte à envoyer à Codex");
+        let confirm = preview
+            .widget_for_response(gtk::ResponseType::Accept)
+            .unwrap();
+        assert!(
+            !confirm.is_sensitive(),
+            "an empty preview must disable sending"
+        );
+        set_dialog_text(&preview, "  ");
+        assert!(!confirm.is_sensitive(), "whitespace is not an excerpt");
+        preview.response(gtk::ResponseType::Accept);
+        assert!(
+            preview.is_visible(),
+            "invalid confirmation must keep the preview open"
+        );
+        assert_eq!(CALLS.load(Ordering::SeqCst), 0);
         set_dialog_text(&preview, "Annulé");
+        assert!(confirm.is_sensitive());
         preview.response(gtk::ResponseType::Cancel);
         assert_eq!(CALLS.load(Ordering::SeqCst), 0);
         assert!(!data.join("themes.json").exists());
