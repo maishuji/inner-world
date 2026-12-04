@@ -12,6 +12,8 @@ One person keeps detailed French brainstorming notes in a separate Git repositor
 4. Review the suggestions in the GUI. Edit one, accept it and discard another. No suggestion becomes an assigned theme before approval.
 5. Close the app. Offline, reopen it and find the same note using the accepted theme. The discarded theme is absent from assigned themes and the Markdown source is byte-for-byte unchanged.
 
+Use the [retrieval walkthrough](../guides/retrieval-walkthrough.md) for the comparison and evidence to record.
+
 ## Failure criteria
 
 An unreadable note must not hide the rest of the library. Missing CLI, wrong authentication, exhausted quota, timeout or malformed response must leave browsing available and previous theme assignments intact. No automatic retry using a paid provider. The app must report a failed save rather than claim success.
