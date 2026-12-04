@@ -381,40 +381,181 @@ impl Ui {
             glib::ControlFlow::Break
         });
     }
+    fn save_additions(&self, i: usize, additions: Vec<String>) -> std::io::Result<()> {
+        let mut entries = self.entries.borrow_mut();
+        let entry = &mut entries[i];
+        let mut merged = entry.tags.clone();
+        merged.extend(additions);
+        library::save_themes(&self.state.borrow(), &entry.note, &merged)?;
+        entry.tags = merged;
+        drop(entries);
+        self.refresh();
+        Ok(())
+    }
+
     fn review(self: &Rc<Self>, i: usize, tags: Vec<String>) {
         let d = dialog(&self.win, "Valider les suggestions");
-        d.content_area().append(&gtk::Label::new(Some(
-            "Un thème par ligne. Modifiez ou supprimez les suggestions.",
-        )));
-        let v = editor(&tags.join("\n"), true);
-        d.content_area().append(&scroll(&v));
-        d.add_button("Tout rejeter", gtk::ResponseType::Cancel);
-        d.add_button("Valider et enregistrer", gtk::ResponseType::Accept);
+        d.set_default_height(360);
+        let area = d.content_area();
+        area.set_spacing(12);
+        area.set_margin_start(12);
+        area.set_margin_end(12);
+        area.set_margin_top(12);
+        area.set_margin_bottom(12);
+        let instructions = gtk::Label::new(Some("Cochez les thèmes à ajouter. Vous pouvez corriger chaque libellé sans le sélectionner. Les libellés vides, sur plusieurs lignes ou déjà associés ne sont pas ajoutés."));
+        instructions.set_wrap(true);
+        instructions.set_xalign(0.0);
+        area.append(&instructions);
+        let error = gtk::Label::new(None);
+        error.set_wrap(true);
+        error.set_xalign(0.0);
+        error.set_visible(false);
+        area.append(&error);
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let rows: Vec<_> = tags
+            .into_iter()
+            .enumerate()
+            .map(|(index, tag)| {
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                let check = gtk::CheckButton::with_label("Garder");
+                check.set_valign(gtk::Align::Start);
+                let field = editor(&tag, true);
+                field.set_hexpand(true);
+                field.set_accepts_tab(false);
+                field.update_property(&[gtk::accessible::Property::Label(&format!(
+                    "Libellé du thème {}",
+                    index + 1
+                ))]);
+                check.update_property(&[gtk::accessible::Property::Label(&format!(
+                    "Garder le thème {}",
+                    index + 1
+                ))]);
+                row.append(&check);
+                row.append(&field);
+                list.append(&row);
+                (check, field)
+            })
+            .collect();
+        let existing = self.entries.borrow()[i].tags.clone();
+        if !existing.is_empty() {
+            let current =
+                gtk::Label::new(Some(&format!("Déjà associés : {}", existing.join(", "))));
+            current.set_wrap(true);
+            current.set_xalign(0.0);
+            area.append(&current);
+        }
+        let scroller = scroll(&list);
+        scroller.set_hscrollbar_policy(gtk::PolicyType::Never);
+        area.append(&scroller);
+        let rows = Rc::new(rows);
+        let existing = Rc::new(existing);
+        d.add_button("Annuler", gtk::ResponseType::Cancel);
+        let save = d
+            .add_button("Ajouter des thèmes", gtk::ResponseType::Accept)
+            .downcast::<gtk::Button>();
+        let Ok(save) = save else { return };
+        save.set_sensitive(false);
+        let update = {
+            let rows = Rc::downgrade(&rows);
+            let existing = existing.clone();
+            let save = save.downgrade();
+            move || {
+                let (Some(rows), Some(save)) = (rows.upgrade(), save.upgrade()) else {
+                    return;
+                };
+                let count = new_themes(
+                    &existing,
+                    rows.iter()
+                        .filter(|(check, _)| check.is_active())
+                        .map(|(_, field)| text(field)),
+                )
+                .len();
+                save.set_sensitive(count > 0);
+                save.set_label(&match count {
+                    0 => "Ajouter des thèmes".into(),
+                    1 => "Ajouter 1 thème".into(),
+                    _ => format!("Ajouter {count} thèmes"),
+                });
+            }
+        };
+        for (check, field) in rows.iter() {
+            let changed = update.clone();
+            check.connect_toggled(move |_| changed());
+            let changed = update.clone();
+            field.buffer().connect_changed(move |_| changed());
+        }
         let ui = self.clone();
-        d.connect_response(move |d, r| {
-            if r == gtk::ResponseType::Accept {
-                let mut entries = ui.entries.borrow_mut();
-                let e = &mut entries[i];
-                let mut merged = e.tags.clone();
-                for t in text(&v).lines().map(str::trim).filter(|s| !s.is_empty()) {
-                    if !merged.iter().any(|s| s == t) {
-                        merged.push(t.into());
-                    }
+        d.connect_response(move |d, response| {
+            if response == gtk::ResponseType::Accept {
+                let additions = new_themes(
+                    &existing,
+                    rows.iter()
+                        .filter(|(check, _)| check.is_active())
+                        .map(|(_, field)| text(field)),
+                );
+                if additions.is_empty() {
+                    return;
                 }
-                if merged != e.tags {
-                    if let Err(err) = library::save_themes(&ui.state.borrow(), &e.note, &merged) {
-                        d.set_title(Some(&format!("Échec de l’enregistrement : {err}")));
-                        return;
-                    }
-                    e.tags = merged;
+                if let Err(err) = ui.save_additions(i, additions) {
+                    d.set_title(Some("Échec de l’enregistrement"));
+                    error.set_text(&format!("Impossible d’enregistrer les thèmes : {err}"));
+                    error.set_visible(true);
+                    return;
                 }
-                drop(entries);
-                ui.refresh();
             }
             d.close();
         });
         d.present();
     }
+
+    fn add_manual(self: &Rc<Self>, i: usize) {
+        let d = dialog(&self.win, "Ajouter des thèmes manuellement");
+        let instructions = gtk::Label::new(Some("Saisissez un thème par ligne."));
+        d.content_area().append(&instructions);
+        let field = editor("", true);
+        d.content_area().append(&scroll(&field));
+        d.add_button("Annuler", gtk::ResponseType::Cancel);
+        d.add_button("Ajouter", gtk::ResponseType::Accept);
+        let ui = self.clone();
+        d.connect_response(move |d, response| {
+            if response == gtk::ResponseType::Accept {
+                let additions = new_themes(
+                    &ui.entries.borrow()[i].tags,
+                    text(&field).lines().map(str::to_owned),
+                );
+                if additions.is_empty() {
+                    instructions.set_text("Saisissez au moins un nouveau thème.");
+                    return;
+                }
+                if let Err(err) = ui.save_additions(i, additions) {
+                    instructions.set_text(&format!("Impossible d’enregistrer les thèmes : {err}"));
+                    return;
+                }
+            }
+            d.close();
+        });
+        d.present();
+    }
+}
+
+fn new_themes(existing: &[String], candidates: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut keys: std::collections::HashSet<_> = existing
+        .iter()
+        .map(|label| label.trim().to_lowercase())
+        .collect();
+    candidates
+        .into_iter()
+        .filter_map(|label| {
+            let label = label.trim();
+            if label.is_empty()
+                || label.chars().any(char::is_control)
+                || !keys.insert(label.to_lowercase())
+            {
+                return None;
+            }
+            Some(label.to_owned())
+        })
+        .collect()
 }
 
 fn build(
@@ -471,7 +612,7 @@ fn build(
     let u = ui.clone();
     manual.connect_clicked(move |_| {
         if let Some(i) = u.selected() {
-            u.review(i, Vec::new());
+            u.add_manual(i);
         }
     });
     let stats = gtk::Button::with_label("Statistiques…");
@@ -582,6 +723,25 @@ mod gtk_tests {
         dialog_editor(dialog).buffer().set_text(value);
     }
 
+    fn theme_row(dialog: &gtk::Dialog, index: usize) -> (gtk::CheckButton, gtk::TextView) {
+        let scroll = dialog
+            .content_area()
+            .last_child()
+            .unwrap()
+            .downcast::<gtk::ScrolledWindow>()
+            .unwrap();
+        let viewport = scroll.child().unwrap().downcast::<gtk::Viewport>().unwrap();
+        let list = viewport.child().unwrap().downcast::<gtk::Box>().unwrap();
+        let mut row = list.first_child().unwrap();
+        for _ in 0..index {
+            row = row.next_sibling().unwrap();
+        }
+        (
+            row.first_child().unwrap().downcast().unwrap(),
+            row.last_child().unwrap().downcast().unwrap(),
+        )
+    }
+
     fn live_review(app: &gtk::Application) {
         let tmp = tempfile::tempdir().unwrap();
         let notes = tmp.path().join("notes");
@@ -598,15 +758,13 @@ mod gtk_tests {
         preview.response(gtk::ResponseType::Accept);
         let review = wait_dialog_until("Valider les suggestions", Duration::from_secs(65));
         assert!(!data.join("themes.json").exists());
-        let suggestions = text(&dialog_editor(&review));
-        let first = suggestions
-            .lines()
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap();
+        let (check, field) = theme_row(&review, 0);
+        let first = text(&field);
+        assert!(!first.trim().is_empty());
         let accepted = format!("{first} — thème vérifié");
         assert!(!original.to_lowercase().contains(&accepted.to_lowercase()));
-        set_dialog_text(&review, &accepted);
+        field.buffer().set_text(&accepted);
+        check.set_active(true);
         review.response(gtk::ResponseType::Accept);
         ui.win.close();
 
@@ -755,6 +913,15 @@ mod gtk_tests {
     }
 
     #[test]
+    fn theme_additions_exclude_empty_multiline_and_duplicates() {
+        let candidates = [" Rust ", "   ", "GTK", "gtk", "une\nligne", " Markdown "];
+        assert_eq!(
+            new_themes(&["rust".into()], candidates.map(str::to_owned)),
+            ["GTK", "Markdown"]
+        );
+    }
+
+    #[test]
     #[ignore = "requires a desktop display"]
     fn confirmed_excerpt_and_review_survive_restart() {
         gtk::init().unwrap();
@@ -804,7 +971,24 @@ mod gtk_tests {
         let review = wait_dialog("Valider les suggestions");
         assert_eq!(CALLS.load(Ordering::SeqCst), 1);
         assert!(!data.join("themes.json").exists());
-        set_dialog_text(&review, APPROVED_THEME);
+        let save = review
+            .widget_for_response(gtk::ResponseType::Accept)
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap();
+        let (first, field) = theme_row(&review, 0);
+        let (second, _) = theme_row(&review, 1);
+        assert!(!first.is_active() && !second.is_active());
+        assert!(!save.is_sensitive());
+        field.buffer().set_text(APPROVED_THEME);
+        assert!(!first.is_active() && !save.is_sensitive());
+        first.set_active(true);
+        assert!(save.is_sensitive());
+        assert_eq!(save.label().as_deref(), Some("Ajouter 1 thème"));
+        second.set_active(true);
+        assert_eq!(save.label().as_deref(), Some("Ajouter 2 thèmes"));
+        second.set_active(false);
+        assert_eq!(save.label().as_deref(), Some("Ajouter 1 thème"));
         review.response(gtk::ResponseType::Accept);
         ui.win.close();
 
@@ -827,11 +1011,15 @@ mod gtk_tests {
 
         degraded.review(degraded.selected().unwrap(), vec!["Jardinage".into()]);
         let review = wait_dialog("Valider les suggestions");
+        let (check, field) = theme_row(&review, 0);
+        check.set_active(true);
         review.response(gtk::ResponseType::Accept);
         assert!(review
             .title()
             .unwrap()
             .starts_with("Échec de l’enregistrement"));
+        assert!(check.is_active());
+        assert_eq!(text(&field), "Jardinage");
         assert_eq!(std::fs::read(state).unwrap(), b"invalid metadata");
         assert_eq!(
             std::fs::read_to_string(notes.join("potager.md")).unwrap(),
