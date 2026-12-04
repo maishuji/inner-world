@@ -59,7 +59,11 @@ struct Entry {
     note: Note,
     tags: Vec<String>,
 }
+type Suggest = fn(&str, &AtomicBool) -> Result<Vec<String>, String>;
+
 struct Ui {
+    suggest_themes: Suggest,
+    data_dir: PathBuf,
     win: gtk::ApplicationWindow,
     list: gtk::ListBox,
     query: gtk::SearchEntry,
@@ -75,7 +79,7 @@ impl Ui {
     fn open(&self, root: &Path) {
         let result = (|| -> std::io::Result<_> {
             let root = root.canonicalize()?;
-            let state = glib::user_data_dir().join("carnet-echo");
+            let state = self.data_dir.clone();
             // Resolve existing ancestors before creating anything inside the library.
             let mut ancestor = state.as_path();
             while !ancestor.try_exists()? {
@@ -204,9 +208,10 @@ impl Ui {
         let flag = cancel.clone();
         d.connect_hide(move |_| flag.store(true, Ordering::Release));
         let flag = cancel.clone();
+        let suggest_themes = self.suggest_themes;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(codex::suggest(&input, &flag));
+            let _ = tx.send(suggest_themes(&input, &flag));
         });
         d.present();
         let ui = self.clone();
@@ -263,7 +268,12 @@ impl Ui {
     }
 }
 
-fn build(app: &gtk::Application, initial: Option<&Path>) {
+fn build(
+    app: &gtk::Application,
+    initial: Option<&Path>,
+    data_dir: PathBuf,
+    suggest_themes: Suggest,
+) -> Rc<Ui> {
     let win = gtk::ApplicationWindow::builder()
         .application(app)
         .title("Carnet Écho")
@@ -273,6 +283,8 @@ fn build(app: &gtk::Application, initial: Option<&Path>) {
     let layout = gtk::Box::new(gtk::Orientation::Vertical, 8);
     let open = gtk::Button::with_label("Ouvrir un dossier…");
     let ui = Rc::new(Ui {
+        suggest_themes,
+        data_dir,
         win,
         list: gtk::ListBox::new(),
         query: gtk::SearchEntry::new(),
@@ -342,6 +354,7 @@ fn build(app: &gtk::Application, initial: Option<&Path>) {
     if let Some(root) = initial {
         ui.open(root);
     }
+    ui
 }
 fn main() -> glib::ExitCode {
     let initial = std::env::args_os().nth(1).map(PathBuf::from);
@@ -349,6 +362,106 @@ fn main() -> glib::ExitCode {
         .application_id("org.carnetecho.CarnetEcho")
         .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
         .build();
-    app.connect_activate(move |app| build(app, initial.as_deref()));
+    app.connect_activate(move |app| {
+        build(
+            app,
+            initial.as_deref(),
+            glib::user_data_dir().join("carnet-echo"),
+            codex::suggest,
+        );
+    });
     app.run_with_args(&["carnet-echo"])
+}
+
+#[cfg(test)]
+mod gtk_tests {
+    use super::*;
+
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn synthetic_provider(input: &str, _: &AtomicBool) -> Result<Vec<String>, String> {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(input, "Le basilic pousse.");
+        Ok(vec!["Potager".into(), "À écarter".into()])
+    }
+
+    fn wait_dialog(title: &str) -> gtk::Dialog {
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            context.iteration(false);
+            for window in gtk::Window::list_toplevels() {
+                if let Ok(dialog) = window.downcast::<gtk::Dialog>() {
+                    if dialog.is_visible() && dialog.title().as_deref() == Some(title) {
+                        return dialog;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("dialog not shown: {title}");
+    }
+
+    fn set_dialog_text(dialog: &gtk::Dialog, value: &str) {
+        let area = dialog.content_area();
+        let scroll = area
+            .last_child()
+            .unwrap()
+            .downcast::<gtk::ScrolledWindow>()
+            .unwrap();
+        scroll
+            .child()
+            .unwrap()
+            .downcast::<gtk::TextView>()
+            .unwrap()
+            .buffer()
+            .set_text(value);
+    }
+
+    #[test]
+    #[ignore = "requires a desktop display"]
+    fn confirmed_excerpt_and_review_survive_restart() {
+        gtk::init().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let notes = tmp.path().join("notes");
+        let data = tmp.path().join("data");
+        std::fs::create_dir(&notes).unwrap();
+        let file = notes.join("potager.md");
+        let original = "# Jardin\n\nLe basilic pousse.\nUne autre phrase.\n";
+        std::fs::write(&file, original).unwrap();
+        let app = gtk::Application::builder()
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let ui = build(&app, Some(&notes), data.clone(), synthetic_provider);
+        ui.suggest.emit_clicked();
+        let preview = wait_dialog("Vérifier le texte à envoyer à Codex");
+        set_dialog_text(&preview, "Annulé");
+        preview.response(gtk::ResponseType::Cancel);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+        assert!(!data.join("themes.json").exists());
+
+        ui.suggest.emit_clicked();
+        let preview = wait_dialog("Vérifier le texte à envoyer à Codex");
+        set_dialog_text(&preview, "Le basilic pousse.");
+        preview.response(gtk::ResponseType::Accept);
+        let review = wait_dialog("Valider les suggestions");
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        assert!(!data.join("themes.json").exists());
+        set_dialog_text(&review, "Plantes aromatiques");
+        review.response(gtk::ResponseType::Accept);
+        ui.win.close();
+
+        let reopened = build(&app, Some(&notes), data, synthetic_provider);
+        reopened.query.set_text("Plantes aromatiques");
+        reopened.refresh();
+        assert_eq!(text(&reopened.source), original);
+        for rejected in ["À écarter", "Potager"] {
+            reopened.query.set_text(rejected);
+            reopened.refresh();
+            assert!(reopened.selected().is_none());
+        }
+        assert_eq!(std::fs::read_to_string(file).unwrap(), original);
+        reopened.win.close();
+    }
 }

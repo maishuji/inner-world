@@ -20,7 +20,7 @@ For remote suggestions, select text and choose **Proposer des thèmes…**. The 
 
 ## Development / Testing
 
-See the [architecture and implementation sequence](docs/architecture/poc.md) for boundaries, tests and open choices. Run `cargo test --locked`, `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings`. For core-only tests without GTK, run `cargo test --locked --no-default-features`.
+See the [architecture and implementation sequence](docs/architecture/poc.md) for boundaries, tests and open choices. Run `cargo test --locked`, `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings`. For core-only tests without GTK, run `cargo test --locked --no-default-features`. With a desktop display, `cargo test --locked --bin carnet-echo -- --ignored` exercises the GUI review flow with a fake provider and does not send anything over the network.
 
 ## Contributing
 
