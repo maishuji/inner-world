@@ -1,0 +1,176 @@
+use gtk::prelude::*;
+use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
+
+/// Renders Markdown into a GTK text buffer without loading linked resources.
+pub fn render(buffer: &gtk::TextBuffer, markdown: &str) {
+    let table = buffer.tag_table();
+    let style = |name| table.lookup(name);
+    if style("md-h1").is_none() {
+        for (index, scale) in [1.65, 1.4, 1.25, 1.15, 1.08, 1.0].into_iter().enumerate() {
+            table.add(&make_tag(&format!("md-h{}", index + 1), |tag| {
+                tag.set_weight(700);
+                tag.set_scale(scale);
+            }));
+        }
+        for tag in [
+            make_tag("md-strong", |tag| tag.set_weight(700)),
+            make_tag("md-emphasis", |tag| {
+                tag.set_style(gtk::pango::Style::Italic)
+            }),
+            make_tag("md-strike", |tag| tag.set_strikethrough(true)),
+            make_tag("md-link", |tag| {
+                tag.set_underline(gtk::pango::Underline::Single)
+            }),
+            make_tag("md-quote", |tag| {
+                tag.set_style(gtk::pango::Style::Italic);
+                tag.set_left_margin(18);
+            }),
+            make_tag("md-code", |tag| tag.set_family(Some("monospace"))),
+            make_tag("md-code-block", |tag| {
+                tag.set_family(Some("monospace"));
+                tag.set_left_margin(12);
+            }),
+        ] {
+            table.add(&tag);
+        }
+    }
+
+    let mut output = String::new();
+    let mut active: Vec<(TagEnd, usize, gtk::TextTag)> = Vec::new();
+    let mut spans: Vec<(usize, usize, gtk::TextTag)> = Vec::new();
+    let mut lists: Vec<Option<u64>> = Vec::new();
+
+    for event in Parser::new_ext(
+        markdown,
+        pulldown_cmark::Options::ENABLE_TASKLISTS | pulldown_cmark::Options::ENABLE_STRIKETHROUGH,
+    ) {
+        match event {
+            Event::Start(tag) => {
+                let formatting = match &tag {
+                    Tag::Heading { level, .. } => {
+                        ensure_block_gap(&mut output);
+                        style(match level {
+                            HeadingLevel::H1 => "md-h1",
+                            HeadingLevel::H2 => "md-h2",
+                            HeadingLevel::H3 => "md-h3",
+                            HeadingLevel::H4 => "md-h4",
+                            HeadingLevel::H5 => "md-h5",
+                            HeadingLevel::H6 => "md-h6",
+                        })
+                    }
+                    Tag::Strong => style("md-strong"),
+                    Tag::Emphasis => style("md-emphasis"),
+                    Tag::Strikethrough => style("md-strike"),
+                    Tag::Link { .. } | Tag::Image { .. } => style("md-link"),
+                    Tag::BlockQuote(_) => {
+                        ensure_block_gap(&mut output);
+                        style("md-quote")
+                    }
+                    Tag::CodeBlock(_) => {
+                        ensure_block_gap(&mut output);
+                        style("md-code-block")
+                    }
+                    Tag::List(start) => {
+                        lists.push(*start);
+                        None
+                    }
+                    Tag::Item => {
+                        ensure_newline(&mut output);
+                        output.push_str(&"  ".repeat(lists.len().saturating_sub(1)));
+                        if let Some(Some(number)) = lists.last_mut() {
+                            output.push_str(&format!("{number}. "));
+                            *number = number.saturating_add(1);
+                        } else {
+                            output.push_str("• ");
+                        }
+                        None
+                    }
+                    Tag::Paragraph => {
+                        if lists.is_empty() {
+                            ensure_block_gap(&mut output);
+                        }
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(style) = formatting {
+                    active.push((tag.to_end(), output.len(), style));
+                }
+            }
+            Event::End(end) => {
+                if end == TagEnd::List(false) || end == TagEnd::List(true) {
+                    lists.pop();
+                    ensure_newline(&mut output);
+                } else if end == TagEnd::Item || end == TagEnd::Paragraph {
+                    ensure_newline(&mut output);
+                }
+                if let Some(index) = active
+                    .iter()
+                    .rposition(|(active_end, _, _)| *active_end == end)
+                {
+                    let (_, start, style) = active.remove(index);
+                    if start < output.len() {
+                        spans.push((start, output.len(), style));
+                    }
+                }
+            }
+            Event::Text(text)
+            | Event::Html(text)
+            | Event::InlineHtml(text)
+            | Event::InlineMath(text)
+            | Event::DisplayMath(text) => output.push_str(&text),
+            Event::Code(text) => {
+                let start = output.len();
+                output.push_str(&text);
+                if start < output.len() {
+                    if let Some(code) = style("md-code") {
+                        spans.push((start, output.len(), code));
+                    }
+                }
+            }
+            Event::SoftBreak => output.push('\n'),
+            Event::HardBreak => ensure_newline(&mut output),
+            Event::Rule => output.push_str("\n────────\n"),
+            Event::TaskListMarker(checked) => {
+                output.push_str(if checked { "☑ " } else { "☐ " })
+            }
+            Event::FootnoteReference(label) => output.push_str(&format!("[{}]", label)),
+        }
+    }
+    buffer.set_text(&output);
+    for (_, start, style) in active {
+        if start < output.len() {
+            spans.push((start, output.len(), style));
+        }
+    }
+    for (start, end, style) in spans {
+        apply_tag(buffer, &output, start, end, &style);
+    }
+}
+
+fn make_tag(name: &str, configure: impl FnOnce(&gtk::TextTag)) -> gtk::TextTag {
+    let tag = gtk::TextTag::builder().name(name).build();
+    configure(&tag);
+    tag
+}
+
+fn ensure_newline(text: &mut String) {
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+}
+
+fn ensure_block_gap(text: &mut String) {
+    ensure_newline(text);
+    if !text.is_empty() && !text.ends_with("\n\n") {
+        text.push('\n');
+    }
+}
+
+fn apply_tag(buffer: &gtk::TextBuffer, text: &str, start: usize, end: usize, tag: &gtk::TextTag) {
+    let start = text[..start].chars().count() as i32;
+    let end = text[..end].chars().count() as i32;
+    let start_iter = buffer.iter_at_offset(start);
+    let end_iter = buffer.iter_at_offset(end);
+    buffer.apply_tag(tag, &start_iter, &end_iter);
+}

@@ -1,3 +1,5 @@
+mod markdown;
+
 use carnet_echo::{
     codex,
     library::{self, Note},
@@ -69,6 +71,8 @@ struct Ui {
     list: gtk::ListBox,
     query: gtk::SearchEntry,
     source: gtk::TextView,
+    rendered: gtk::TextView,
+    reading_modes: gtk::Stack,
     accepted: gtk::Label,
     suggest: gtk::Button,
     entries: RefCell<Vec<Entry>>,
@@ -183,6 +187,19 @@ impl Ui {
         self.source
             .buffer()
             .set_text(passage.as_deref().unwrap_or(""));
+        markdown::render(&self.rendered.buffer(), passage.as_deref().unwrap_or(""));
+        let query = self.query.text();
+        if !query.trim().is_empty() {
+            let buffer = self.rendered.buffer();
+            if let Some((mut start, end)) = buffer.start_iter().forward_search(
+                query.trim(),
+                gtk::TextSearchFlags::CASE_INSENSITIVE,
+                None,
+            ) {
+                buffer.select_range(&start, &end);
+                self.rendered.scroll_to_iter(&mut start, 0.1, false, 0., 0.);
+            }
+        }
         if let Some(e) = entry {
             if let Some(line) = library::matching_passage(&e.note, self.query.text().trim()) {
                 if let Some((mut start, end)) = self.source.buffer().start_iter().forward_search(
@@ -292,7 +309,11 @@ impl Ui {
         ));
         instructions.set_wrap(true);
         d.content_area().append(&instructions);
-        let b = self.source.buffer();
+        let b = if self.reading_modes.visible_child_name().as_deref() == Some("source") {
+            self.source.buffer()
+        } else {
+            self.rendered.buffer()
+        };
         let excerpt = b
             .selection_bounds()
             .map(|(a, z)| b.text(&a, &z, false).to_string())
@@ -417,6 +438,8 @@ fn build(
         list: gtk::ListBox::new(),
         query: gtk::SearchEntry::new(),
         source: editor("", false),
+        rendered: editor("", false),
+        reading_modes: gtk::Stack::new(),
         accepted: gtk::Label::new(None),
         suggest: gtk::Button::with_label("Proposer des thèmes…"),
         entries: Default::default(),
@@ -432,9 +455,16 @@ fn build(
     layout.append(&scroll(&ui.list));
     layout.append(&ui.accepted);
     layout.append(&gtk::Label::new(Some(
-        "Note source — sélectionnez un passage pour limiter l’extrait",
+        "Sélectionnez un passage pour limiter l’extrait à envoyer",
     )));
-    layout.append(&scroll(&ui.source));
+    ui.reading_modes
+        .add_titled(&scroll(&ui.rendered), Some("rendered"), "Lecture");
+    ui.reading_modes
+        .add_titled(&scroll(&ui.source), Some("source"), "Source Markdown");
+    let modes = gtk::StackSwitcher::new();
+    modes.set_stack(Some(&ui.reading_modes));
+    layout.append(&modes);
+    layout.append(&ui.reading_modes);
     layout.append(&ui.suggest);
     let manual = gtk::Button::with_label("Ajouter des thèmes manuellement…");
     layout.append(&manual);
@@ -590,6 +620,48 @@ mod gtk_tests {
         );
         assert_eq!(std::fs::read_to_string(file).unwrap(), original);
         reopened.win.close();
+    }
+
+    fn check_markdown(app: &gtk::Application) {
+        let tmp = tempfile::tempdir().unwrap();
+        let notes = tmp.path().join("notes");
+        std::fs::create_dir(&notes).unwrap();
+        let source = "# Jardin\n\nLe **basilic** pousse.\n\n- Une idée\n";
+        std::fs::write(notes.join("jardin.md"), source).unwrap();
+        let ui = build(
+            app,
+            Some(&notes),
+            tmp.path().join("data"),
+            synthetic_provider,
+        );
+        assert_eq!(
+            ui.reading_modes.visible_child_name().as_deref(),
+            Some("rendered")
+        );
+        let rendered = text(&ui.rendered);
+        assert!(rendered.contains("Le basilic pousse."));
+        assert!(!rendered.contains("**"));
+        assert!(rendered.contains("• Une idée"));
+        let rendered_buffer = ui.rendered.buffer();
+        assert!(rendered_buffer
+            .start_iter()
+            .tags()
+            .iter()
+            .any(|tag| tag.name().as_deref() == Some("md-h1")));
+        assert_eq!(text(&ui.source), source);
+        let buffer = ui.rendered.buffer();
+        let (start, end) = buffer
+            .start_iter()
+            .forward_search("Le basilic pousse.", gtk::TextSearchFlags::TEXT_ONLY, None)
+            .unwrap();
+        buffer.select_range(&start, &end);
+        ui.suggest.emit_clicked();
+        let preview = wait_dialog("Vérifier le texte à envoyer à Codex");
+        assert_eq!(text(&dialog_editor(&preview)), "Le basilic pousse.");
+        preview.response(gtk::ResponseType::Cancel);
+        ui.reading_modes.set_visible_child_name("source");
+        assert_eq!(text(&ui.source), source);
+        ui.win.close();
     }
 
     fn check_chronology(app: &gtk::Application) {
@@ -768,6 +840,7 @@ mod gtk_tests {
         review.response(gtk::ResponseType::Cancel);
         degraded.win.close();
         check_chronology(&app);
+        check_markdown(&app);
 
         if std::env::var("CARNET_ECHO_LIVE_GUI").as_deref() == Ok("1") {
             live_review(&app);
