@@ -171,7 +171,7 @@ impl Ui {
     fn preview(self: &Rc<Self>, i: usize) {
         let d = dialog(&self.win, "Vérifier le texte à envoyer à Codex");
         d.content_area().append(&gtk::Label::new(Some(
-            "Saisissez ou vérifiez l’extrait. L’adaptateur distant est désactivé dans ce POC.",
+            "Seul cet extrait de vos notes sera fourni à Codex via Internet. Vérifiez-le avant de confirmer.",
         )));
         let b = self.source.buffer();
         let excerpt = b
@@ -278,7 +278,7 @@ fn build(app: &gtk::Application, initial: Option<&Path>) {
         query: gtk::SearchEntry::new(),
         source: editor("", false),
         accepted: gtk::Label::new(None),
-        suggest: gtk::Button::with_label("Proposer des thèmes (indisponible)…"),
+        suggest: gtk::Button::with_label("Proposer des thèmes…"),
         entries: Default::default(),
         visible: Default::default(),
         state: Default::default(),
