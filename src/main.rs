@@ -59,6 +59,7 @@ fn message(parent: &gtk::ApplicationWindow, value: &str) {
 
 struct Entry {
     date: Option<chrono::NaiveDate>,
+    preview: String,
     note: Note,
     tags: Vec<String>,
 }
@@ -117,6 +118,7 @@ impl Ui {
                 .zip(tags)
                 .map(|(note, tags)| Entry {
                     date: carnet_echo::chronology::session_date(&note.body),
+                    preview: markdown::preview(&note.body, &note.title),
                     note,
                     tags,
                 })
@@ -159,11 +161,7 @@ impl Ui {
             {
                 self.visible.borrow_mut().push(i);
                 let row = gtk::ListBoxRow::new();
-                let title = match e.date {
-                    Some(date) => format!("{date} — {}", e.note.title),
-                    None => e.note.title.clone(),
-                };
-                row.set_child(Some(&gtk::Label::new(Some(&title))));
+                row.set_child(Some(&session_card(e)));
                 self.list.append(&row);
                 let dated = e.date.is_some();
                 if previous_group != Some(dated) {
@@ -558,6 +556,43 @@ fn new_themes(existing: &[String], candidates: impl IntoIterator<Item = String>)
         .collect()
 }
 
+fn card_label(value: &str, lines: i32) -> gtk::Label {
+    let label = gtk::Label::new(Some(value));
+    label.set_xalign(0.0);
+    label.set_wrap(true);
+    label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    label.set_lines(lines);
+    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    label
+}
+
+fn session_card(entry: &Entry) -> gtk::Box {
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    card.add_css_class("session-card");
+    let title = card_label(&entry.note.title, 2);
+    title.add_css_class("heading");
+    card.append(&title);
+    if entry.date.is_some() || !entry.tags.is_empty() {
+        let meta = entry
+            .date
+            .map(|date| date.to_string())
+            .into_iter()
+            .chain(entry.tags.iter().cloned())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let meta = card_label(&meta, 2);
+        meta.add_css_class("dim-label");
+        card.append(&meta);
+    }
+    let snippet = if entry.preview.is_empty() {
+        "Aucun aperçu textuel"
+    } else {
+        &entry.preview
+    };
+    card.append(&card_label(snippet, 3));
+    card
+}
+
 fn build(
     app: &gtk::Application,
     initial: Option<&Path>,
@@ -567,8 +602,8 @@ fn build(
     let win = gtk::ApplicationWindow::builder()
         .application(app)
         .title("Carnet Écho")
-        .default_width(720)
-        .default_height(600)
+        .default_width(1000)
+        .default_height(660)
         .build();
     let layout = gtk::Box::new(gtk::Orientation::Vertical, 8);
     let open = gtk::Button::with_label("Ouvrir un dossier…");
@@ -593,19 +628,34 @@ fn build(
     );
     layout.append(&open);
     layout.append(&ui.query);
-    layout.append(&scroll(&ui.list));
-    layout.append(&ui.accepted);
-    layout.append(&gtk::Label::new(Some(
+    ui.list.add_css_class("session-list");
+    let cards = scroll(&ui.list);
+    cards.set_hscrollbar_policy(gtk::PolicyType::Never);
+    cards.set_min_content_width(240);
+    let detail = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    detail.append(&ui.accepted);
+    ui.accepted.set_wrap(true);
+    let selection_hint = gtk::Label::new(Some(
         "Sélectionnez un passage pour limiter l’extrait à envoyer",
-    )));
+    ));
+    selection_hint.set_wrap(true);
+    detail.append(&selection_hint);
     ui.reading_modes
         .add_titled(&scroll(&ui.rendered), Some("rendered"), "Lecture");
     ui.reading_modes
         .add_titled(&scroll(&ui.source), Some("source"), "Source Markdown");
     let modes = gtk::StackSwitcher::new();
     modes.set_stack(Some(&ui.reading_modes));
-    layout.append(&modes);
-    layout.append(&ui.reading_modes);
+    detail.append(&modes);
+    detail.append(&ui.reading_modes);
+    let panes = gtk::Paned::new(gtk::Orientation::Horizontal);
+    panes.set_start_child(Some(&cards));
+    panes.set_end_child(Some(&detail));
+    panes.set_position(330);
+    panes.set_resize_start_child(false);
+    panes.set_wide_handle(true);
+    panes.set_vexpand(true);
+    layout.append(&panes);
     layout.append(&ui.suggest);
     let manual = gtk::Button::with_label("Ajouter des thèmes manuellement…");
     layout.append(&manual);
@@ -665,6 +715,13 @@ fn main() -> glib::ExitCode {
         .application_id("org.carnetecho.CarnetEcho")
         .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
         .build();
+    app.connect_startup(|_| {
+        if let Some(display) = gtk::gdk::Display::default() {
+            let css = gtk::CssProvider::new();
+            css.load_from_data(".session-list row { margin: 3px 6px; border-radius: 10px; } .session-card { padding: 10px 12px; border: 1px solid alpha(currentColor, 0.20); border-radius: 10px; }");
+            gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        }
+    });
     app.connect_activate(move |app| {
         build(
             app,
@@ -846,6 +903,16 @@ mod gtk_tests {
             .map(|e| e.note.title.clone())
             .collect();
         assert_eq!(titles, ["Récente", "Ancienne", "Inconnue"]);
+        let row = ui.list.row_at_index(2).unwrap();
+        let card = row
+            .child()
+            .unwrap()
+            .downcast::<gtk::Box>()
+            .expect("session card");
+        let excerpt = card.last_child().unwrap().downcast::<gtk::Label>().unwrap();
+        assert_eq!(excerpt.text(), "Un mot distinctif.");
+        ui.list.select_row(Some(&row));
+        assert!(text(&ui.source).contains("mot distinctif"));
         assert!(ui.list.row_at_index(2).unwrap().header().is_some());
         ui.query.set_text("distinctif");
         ui.refresh();

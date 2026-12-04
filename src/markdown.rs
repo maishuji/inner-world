@@ -1,6 +1,52 @@
 use gtk::prelude::*;
 use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
 
+/// Extract a short, inert plain-text preview, skipping metadata and the repeated title.
+pub fn preview(markdown: &str, title: &str) -> String {
+    use pulldown_cmark::Options;
+    const LIMIT: usize = 180;
+    let mut output = String::new();
+    let mut heading = None;
+    let mut metadata = false;
+    for event in Parser::new_ext(
+        markdown.trim_start_matches('\u{feff}'),
+        Options::ENABLE_YAML_STYLE_METADATA_BLOCKS,
+    ) {
+        match event {
+            Event::Start(Tag::MetadataBlock(_)) => metadata = true,
+            Event::End(TagEnd::MetadataBlock(_)) => metadata = false,
+            Event::Start(Tag::Heading { .. }) => heading = Some(String::new()),
+            Event::End(TagEnd::Heading(_)) => {
+                if let Some(label) = heading.take().filter(|label| label.trim() != title) {
+                    output.push_str(&label);
+                    output.push(' ');
+                }
+            }
+            Event::Text(text) | Event::Code(text) if !metadata => {
+                heading.as_mut().unwrap_or(&mut output).push_str(&text);
+            }
+            Event::SoftBreak
+            | Event::HardBreak
+            | Event::End(TagEnd::Item | TagEnd::Paragraph | TagEnd::CodeBlock) => output.push(' '),
+            _ => {}
+        }
+        if output
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .take(LIMIT + 1)
+            .count()
+            > LIMIT
+        {
+            break;
+        }
+    }
+    let normalized = output.split_whitespace().collect::<Vec<_>>().join(" ");
+    match normalized.char_indices().nth(LIMIT) {
+        Some((end, _)) => format!("{}…", normalized[..end].trim_end()),
+        None => normalized,
+    }
+}
+
 /// Renders Markdown into a GTK text buffer without loading linked resources.
 pub fn render(buffer: &gtk::TextBuffer, markdown: &str) {
     let table = buffer.tag_table();
@@ -173,4 +219,21 @@ fn apply_tag(buffer: &gtk::TextBuffer, text: &str, start: usize, end: usize, tag
     let start_iter = buffer.iter_at_offset(start);
     let end_iter = buffer.iter_at_offset(end);
     buffer.apply_tag(tag, &start_iter, &end_iter);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview;
+
+    #[test]
+    fn strips_front_matter_markup_and_repeated_title() {
+        let note = "---\ndate: 2024-01-02\n---\n# Jardin\n\nUne **idée** avec [un lien](https://example.test).\n\n- Suite";
+        assert_eq!(preview(note, "Jardin"), "Une idée avec un lien. Suite");
+    }
+
+    #[test]
+    fn truncates_on_a_character_boundary() {
+        let input = "é".repeat(200);
+        assert_eq!(preview(&input, "Autre"), format!("{}…", "é".repeat(180)));
+    }
 }
