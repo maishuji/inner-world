@@ -466,10 +466,67 @@ mod gtk_tests {
         reopened.win.close();
     }
 
+    const RESTART_TEST_ROOT: &str = "CARNET_ECHO_GTK_RESTART_FIXTURE";
+    const APPROVED_THEME: &str = "Plantes aromatiques";
+
+    fn assert_reopened_library(app: &gtk::Application, fixture: &Path) {
+        let notes = fixture.join("notes");
+        let original = std::fs::read_to_string(notes.join("potager.md")).unwrap();
+        let reopened = build(app, Some(&notes), fixture.join("data"), synthetic_provider);
+        reopened.query.set_text(APPROVED_THEME);
+        reopened.refresh();
+        assert_eq!(text(&reopened.source), original);
+        assert_eq!(
+            reopened.accepted.text(),
+            format!("Thèmes acceptés : {APPROVED_THEME}")
+        );
+        for rejected in ["À écarter", "Potager"] {
+            reopened.query.set_text(rejected);
+            reopened.refresh();
+            assert!(reopened.selected().is_none());
+        }
+        reopened.win.close();
+    }
+
+    fn verify_in_fresh_process(fixture: &Path) {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "gtk_tests::confirmed_excerpt_and_review_survive_restart",
+            ])
+            .env(RESTART_TEST_ROOT, fixture)
+            .env_remove("CARNET_ECHO_LIVE_GUI")
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(
+                    status.success(),
+                    "fresh process did not recover the approved theme"
+                );
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("fresh-process GTK verification timed out");
+    }
+
     #[test]
     #[ignore = "requires a desktop display"]
     fn confirmed_excerpt_and_review_survive_restart() {
         gtk::init().unwrap();
+        let app = gtk::Application::builder()
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        if let Some(fixture) = std::env::var_os(RESTART_TEST_ROOT) {
+            assert_reopened_library(&app, Path::new(&fixture));
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let notes = tmp.path().join("notes");
         let data = tmp.path().join("data");
@@ -477,10 +534,6 @@ mod gtk_tests {
         let file = notes.join("potager.md");
         let original = "# Jardin\n\nLe basilic pousse.\nUne autre phrase.\n";
         std::fs::write(&file, original).unwrap();
-        let app = gtk::Application::builder()
-            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
-            .build();
-        app.register(None::<&gtk::gio::Cancellable>).unwrap();
         let ui = build(&app, Some(&notes), data.clone(), synthetic_provider);
         ui.suggest.emit_clicked();
         let preview = wait_dialog("Vérifier le texte à envoyer à Codex");
@@ -496,30 +549,16 @@ mod gtk_tests {
         let review = wait_dialog("Valider les suggestions");
         assert_eq!(CALLS.load(Ordering::SeqCst), 1);
         assert!(!data.join("themes.json").exists());
-        set_dialog_text(&review, "Plantes aromatiques");
+        set_dialog_text(&review, APPROVED_THEME);
         review.response(gtk::ResponseType::Accept);
         ui.win.close();
 
-        let reopened = build(&app, Some(&notes), data, synthetic_provider);
-        reopened.query.set_text("Plantes aromatiques");
-        reopened.refresh();
-        assert_eq!(text(&reopened.source), original);
-        for rejected in ["À écarter", "Potager"] {
-            reopened.query.set_text(rejected);
-            reopened.refresh();
-            assert!(reopened.selected().is_none());
-        }
+        verify_in_fresh_process(tmp.path());
         assert_eq!(std::fs::read_to_string(file).unwrap(), original);
-        reopened.win.close();
 
-        let state = reopened.data_dir.join("themes.json");
+        let state = data.join("themes.json");
         std::fs::write(&state, b"invalid metadata").unwrap();
-        let degraded = build(
-            &app,
-            Some(&notes),
-            reopened.data_dir.clone(),
-            synthetic_provider,
-        );
+        let degraded = build(&app, Some(&notes), data, synthetic_provider);
         let warning = wait_dialog("Information");
         warning.response(gtk::ResponseType::Close);
         degraded.query.set_text("basilic");
