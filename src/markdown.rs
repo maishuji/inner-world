@@ -1,16 +1,16 @@
 use gtk::prelude::*;
-use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use unicode_width::UnicodeWidthStr;
 
 /// Extract a short, inert plain-text preview, skipping metadata and the repeated title.
 pub fn preview(markdown: &str, title: &str) -> String {
-    use pulldown_cmark::Options;
     const LIMIT: usize = 180;
     let mut output = String::new();
     let mut heading = None;
     let mut metadata = false;
     for event in Parser::new_ext(
         markdown.trim_start_matches('\u{feff}'),
-        Options::ENABLE_YAML_STYLE_METADATA_BLOCKS,
+        Options::ENABLE_YAML_STYLE_METADATA_BLOCKS | Options::ENABLE_TABLES,
     ) {
         match event {
             Event::Start(Tag::MetadataBlock(_)) => metadata = true,
@@ -27,7 +27,13 @@ pub fn preview(markdown: &str, title: &str) -> String {
             }
             Event::SoftBreak
             | Event::HardBreak
-            | Event::End(TagEnd::Item | TagEnd::Paragraph | TagEnd::CodeBlock) => output.push(' '),
+            | Event::End(
+                TagEnd::Item
+                | TagEnd::Paragraph
+                | TagEnd::CodeBlock
+                | TagEnd::TableCell
+                | TagEnd::TableRow,
+            ) => output.push(' '),
             _ => {}
         }
         if output
@@ -60,6 +66,10 @@ pub fn render(buffer: &gtk::TextBuffer, markdown: &str) {
         }
         for tag in [
             make_tag("md-strong", |tag| tag.set_weight(700)),
+            make_tag("md-table", |tag| {
+                tag.set_family(Some("monospace"));
+                tag.set_wrap_mode(gtk::WrapMode::None);
+            }),
             make_tag("md-emphasis", |tag| {
                 tag.set_style(gtk::pango::Style::Italic)
             }),
@@ -86,11 +96,24 @@ pub fn render(buffer: &gtk::TextBuffer, markdown: &str) {
     let mut spans: Vec<(usize, usize, gtk::TextTag)> = Vec::new();
     let mut lists: Vec<Option<u64>> = Vec::new();
 
-    for event in Parser::new_ext(
+    let mut events = Parser::new_ext(
         markdown,
-        pulldown_cmark::Options::ENABLE_TASKLISTS | pulldown_cmark::Options::ENABLE_STRIKETHROUGH,
-    ) {
+        Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES,
+    );
+    while let Some(event) = events.next() {
         match event {
+            Event::Start(Tag::Table(alignments)) => {
+                ensure_block_gap(&mut output);
+                let start = output.len();
+                let header_end = append_table(&mut output, &alignments, &mut events);
+                if let Some(tag) = style("md-table") {
+                    spans.push((start, output.len(), tag));
+                }
+                if let Some(tag) = style("md-strong") {
+                    spans.push((start, header_end, tag));
+                }
+                ensure_block_gap(&mut output);
+            }
             Event::Start(tag) => {
                 let formatting = match &tag {
                     Tag::Heading { level, .. } => {
@@ -194,6 +217,67 @@ pub fn render(buffer: &gtk::TextBuffer, markdown: &str) {
     }
 }
 
+// Keep cells in the text buffer so search, selection, and copying still work.
+fn append_table<'a>(
+    output: &mut String,
+    alignments: &[Alignment],
+    events: &mut impl Iterator<Item = Event<'a>>,
+) -> usize {
+    let mut rows = Vec::new();
+    let mut cells = Vec::new();
+    let mut cell = String::new();
+    for event in events {
+        match event {
+            Event::End(TagEnd::Table) => break,
+            Event::End(TagEnd::TableCell) => cells.push(std::mem::take(&mut cell)),
+            Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
+                rows.push(std::mem::take(&mut cells))
+            }
+            Event::Text(text) | Event::Code(text) | Event::InlineHtml(text) => cell.push_str(&text),
+            Event::SoftBreak | Event::HardBreak => cell.push(' '),
+            _ => {}
+        }
+    }
+    let mut widths = vec![1; alignments.len()];
+    for row in &rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.as_str().width());
+        }
+    }
+    let mut header_end = output.len();
+    for (index, row) in rows.iter().enumerate() {
+        for (column, (width, alignment)) in widths.iter().zip(alignments).enumerate() {
+            if column != 0 {
+                output.push_str(" │ ");
+            }
+            let cell = row.get(column).map(String::as_str).unwrap_or_default();
+            let padding = width.saturating_sub(cell.width());
+            let left = match alignment {
+                Alignment::Right => padding,
+                Alignment::Center => padding / 2,
+                _ => 0,
+            };
+            output.extend(std::iter::repeat_n(' ', left));
+            output.push_str(cell);
+            if column + 1 != widths.len() {
+                output.extend(std::iter::repeat_n(' ', padding - left));
+            }
+        }
+        output.push('\n');
+        if index == 0 {
+            header_end = output.len() - 1;
+            for (column, width) in widths.iter().enumerate() {
+                if column != 0 {
+                    output.push_str("─┼─");
+                }
+                output.extend(std::iter::repeat_n('─', *width));
+            }
+            output.push('\n');
+        }
+    }
+    header_end
+}
+
 fn make_tag(name: &str, configure: impl FnOnce(&gtk::TextTag)) -> gtk::TextTag {
     let tag = gtk::TextTag::builder().name(name).build();
     configure(&tag);
@@ -229,6 +313,12 @@ mod tests {
     fn strips_front_matter_markup_and_repeated_title() {
         let note = "---\ndate: 2024-01-02\n---\n# Jardin\n\nUne **idée** avec [un lien](https://example.test).\n\n- Suite";
         assert_eq!(preview(note, "Jardin"), "Une idée avec un lien. Suite");
+    }
+
+    #[test]
+    fn table_preview_separates_cells_without_markdown_delimiters() {
+        let note = "| Question | Réponse |\n|---|---|\n| Qui ? | **Moi** |";
+        assert_eq!(preview(note, "Autre"), "Question Réponse Qui ? Moi");
     }
 
     #[test]

@@ -1007,6 +1007,17 @@ mod gtk_tests {
         preview.response(gtk::ResponseType::Cancel);
         ui.reading_modes.set_visible_child_name("source");
         assert_eq!(text(&ui.source), source);
+        let table = "| Question | Exemple de règle |\n|---|---|\n| Qui fait quoi ? | Un agent **implémente**, un autre relit |\n| Qui tranche ? | Arbitrage humain |\n\nAprès le tableau.";
+        markdown::render(&ui.rendered.buffer(), table);
+        let rendered = text(&ui.rendered);
+        assert!(rendered.contains("Qui fait quoi ? │ Un agent implémente, un autre relit"));
+        assert!(rendered.contains("│ Arbitrage humain"));
+        assert!(ui.rendered.buffer().start_iter().tags().iter().any(|tag| {
+            tag.name().as_deref() == Some("md-table") && tag.wrap_mode() == gtk::WrapMode::None
+        }));
+        assert!(!rendered.contains("|---|---|"));
+        assert!(rendered.contains("\n\nAprès le tableau."));
+        assert_eq!(text(&ui.source), source);
         ui.win.close();
     }
 
