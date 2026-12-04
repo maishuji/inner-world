@@ -2,7 +2,9 @@
 
 ## Getting Started
 
-From the repository root on Linux, run `cargo run --locked -- /path/to/notes` (or omit the folder and choose one in the window). Search for a phrase in a Markdown note, add a theme manually, then restart and search for the theme. Use synthetic notes for the first walkthrough.
+From the repository root on Linux, run `make run`. It opens the sibling `my-research-repo/brainstorming` directory if present; otherwise, choose a folder in the app. Use `make run NOTES="/path/to/notes"` to open a different folder, or `make run NOTES=` to start without opening one. Without Make, use `cargo run --locked -- /path/to/notes`.
+
+Search for a phrase in a Markdown note, add a theme manually, then restart and search for the theme. Use synthetic notes for the first walkthrough.
 
 ## Overview
 
