@@ -117,6 +117,7 @@ struct Ui {
     rendered: gtk::TextView,
     reading_modes: gtk::Stack,
     accepted: gtk::Label,
+    manage: gtk::Button,
     suggest: gtk::Button,
     entries: RefCell<Vec<Entry>>,
     visible: RefCell<Vec<usize>>,
@@ -261,6 +262,8 @@ impl Ui {
             "Thèmes acceptés : {}",
             entry.map(|e| e.tags.join(", ")).unwrap_or_default()
         ));
+        self.manage
+            .set_sensitive(entry.is_some_and(|e| !e.tags.is_empty()));
         self.suggest
             .set_sensitive(passage.is_some_and(|p| !p.trim().is_empty()));
     }
@@ -427,15 +430,72 @@ impl Ui {
         });
     }
     fn save_additions(&self, i: usize, additions: Vec<String>) -> std::io::Result<()> {
+        let mut themes = self.entries.borrow()[i].tags.clone();
+        themes.extend(additions);
+        self.save_note_themes(i, themes)
+    }
+
+    fn save_note_themes(&self, i: usize, themes: Vec<String>) -> std::io::Result<()> {
         let mut entries = self.entries.borrow_mut();
         let entry = &mut entries[i];
-        let mut merged = entry.tags.clone();
-        merged.extend(additions);
-        library::save_themes(&self.state.borrow(), &entry.note, &merged)?;
-        entry.tags = merged;
+        library::save_themes(&self.state.borrow(), &entry.note, &themes)?;
+        entry.tags = themes;
         drop(entries);
         self.refresh();
+        if let Some(position) = self.visible.borrow().iter().position(|&entry| entry == i) {
+            self.list
+                .select_row(self.list.row_at_index(position as i32).as_ref());
+        }
         Ok(())
+    }
+
+    fn manage_themes(self: &Rc<Self>, i: usize) {
+        let entry = self.entries.borrow();
+        if entry[i].tags.is_empty() {
+            return;
+        }
+        let themes = entry[i].tags.clone();
+        drop(entry);
+        let d = dialog(&self.win, "Gérer les thèmes associés");
+        let area = d.content_area();
+        area.set_spacing(8);
+        area.set_margin_start(12);
+        area.set_margin_end(12);
+        let instructions = gtk::Label::new(Some("Décochez les thèmes à retirer de cette note."));
+        instructions.set_wrap(true);
+        area.append(&instructions);
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let choices: Vec<_> = themes
+            .into_iter()
+            .map(|theme| {
+                let check = gtk::CheckButton::with_label(&theme);
+                check.set_active(true);
+                list.append(&check);
+                (theme, check)
+            })
+            .collect();
+        area.append(&scroll(&list));
+        d.add_button("Annuler", gtk::ResponseType::Cancel);
+        d.add_button("Enregistrer", gtk::ResponseType::Accept);
+        let ui = self.clone();
+        d.connect_response(move |d, response| {
+            if response == gtk::ResponseType::Accept {
+                let remaining: Vec<_> = choices
+                    .iter()
+                    .filter(|(_, check)| check.is_active())
+                    .map(|(theme, _)| theme.clone())
+                    .collect();
+                if remaining.len() != choices.len() {
+                    if let Err(err) = ui.save_note_themes(i, remaining) {
+                        instructions
+                            .set_text(&format!("Impossible d’enregistrer les thèmes : {err}"));
+                        return;
+                    }
+                }
+            }
+            d.close();
+        });
+        d.present();
     }
 
     fn review(self: &Rc<Self>, i: usize, tags: Vec<String>) {
@@ -671,6 +731,7 @@ fn build(
         rendered: editor("", false),
         reading_modes: gtk::Stack::new(),
         accepted: gtk::Label::new(None),
+        manage: gtk::Button::with_label("Gérer les thèmes associés…"),
         suggest: gtk::Button::with_label("Proposer des thèmes…"),
         entries: Default::default(),
         visible: Default::default(),
@@ -694,6 +755,14 @@ fn build(
     cards.set_min_content_width(240);
     let detail = gtk::Box::new(gtk::Orientation::Vertical, 8);
     detail.append(&ui.accepted);
+    ui.manage.set_halign(gtk::Align::Start);
+    detail.append(&ui.manage);
+    let u = ui.clone();
+    ui.manage.connect_clicked(move |_| {
+        if let Some(i) = u.selected() {
+            u.manage_themes(i);
+        }
+    });
     ui.accepted.set_wrap(true);
     let selection_hint = gtk::Label::new(Some(
         "Sélectionnez un passage pour limiter l’extrait à envoyer",
@@ -992,6 +1061,59 @@ mod gtk_tests {
         ui.win.close();
     }
 
+    fn check_remove_theme(app: &gtk::Application) {
+        let fixture = tempfile::tempdir().unwrap();
+        let notes = fixture.path().join("notes");
+        std::fs::create_dir(&notes).unwrap();
+        let path = notes.join("jardin.md");
+        let original = "# Jardin\nUne note.";
+        std::fs::write(&path, original).unwrap();
+        let ui = build(
+            app,
+            Some(&notes),
+            fixture.path().join("data"),
+            synthetic_provider,
+        );
+        assert!(!ui.manage.is_sensitive());
+        ui.save_additions(0, vec!["Potager".into(), "Saisons".into()])
+            .unwrap();
+        let uncheck = || {
+            ui.manage.emit_clicked();
+            let dialog = wait_dialog("Gérer les thèmes associés");
+            let scroll = dialog
+                .content_area()
+                .last_child()
+                .unwrap()
+                .downcast::<gtk::ScrolledWindow>()
+                .unwrap();
+            let viewport = scroll.child().unwrap().downcast::<gtk::Viewport>().unwrap();
+            let list = viewport.child().unwrap().downcast::<gtk::Box>().unwrap();
+            let first = list
+                .first_child()
+                .unwrap()
+                .downcast::<gtk::CheckButton>()
+                .unwrap();
+            assert!(first.is_active());
+            first.set_active(false);
+            dialog
+        };
+        uncheck().response(gtk::ResponseType::Cancel);
+        assert_eq!(
+            library::themes(&ui.state.borrow(), &ui.entries.borrow()[0].note).unwrap(),
+            ["Potager", "Saisons"]
+        );
+        ui.query.set_text("Potager");
+        ui.refresh();
+        uncheck().response(gtk::ResponseType::Accept);
+        assert!(ui.selected().is_none());
+        assert_eq!(
+            library::themes(&ui.state.borrow(), &ui.entries.borrow()[0].note).unwrap(),
+            ["Saisons"]
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+        ui.win.close();
+    }
+
     const RESTART_TEST_ROOT: &str = "CARNET_ECHO_GTK_RESTART_FIXTURE";
     const APPROVED_THEME: &str = "Plantes aromatiques";
 
@@ -1168,6 +1290,7 @@ mod gtk_tests {
         degraded.win.close();
         check_chronology(&app);
         check_markdown(&app);
+        check_remove_theme(&app);
 
         if std::env::var("CARNET_ECHO_LIVE_GUI").as_deref() == Ok("1") {
             live_review(&app);
