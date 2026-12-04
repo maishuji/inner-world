@@ -20,7 +20,7 @@ For remote suggestions, select text and choose **Proposer des thèmes…**. The 
 
 ## Development / Testing
 
-See the [documentation index](docs/README.md) for the next product requirements. See the [architecture and implementation sequence](docs/architecture/poc.md) for boundaries, tests and open choices. Run `cargo test --locked`, `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings`. For core-only tests without GTK, run `cargo test --locked --no-default-features`. With a desktop display, `cargo test --locked --bin carnet-echo -- --ignored` exercises the GUI review flow with a fake provider and does not send anything over the network.
+See the [documentation index](docs/README.md) for the next product requirements. See the [architecture and implementation sequence](docs/architecture/poc.md) for boundaries, tests and open choices. Run `cargo test --locked`, `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings`. For core-only tests without GTK, run `cargo test --locked --no-default-features`. With a desktop display, `cargo test --locked --bin carnet-echo -- --ignored` exercises the GUI review flow with a fake provider and does not send anything over the network. Set `CARNET_ECHO_LIVE_GUI=1` for the same command to also exercise the GUI with real Codex. This opt-in sends one synthetic excerpt and uses ChatGPT subscription quota.
 
 ## Contributing
 

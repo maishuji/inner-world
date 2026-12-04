@@ -392,8 +392,12 @@ mod gtk_tests {
     }
 
     fn wait_dialog(title: &str) -> gtk::Dialog {
+        wait_dialog_until(title, Duration::from_secs(3))
+    }
+
+    fn wait_dialog_until(title: &str, timeout: Duration) -> gtk::Dialog {
         let context = glib::MainContext::default();
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let deadline = std::time::Instant::now() + timeout;
         while std::time::Instant::now() < deadline {
             context.iteration(false);
             for window in gtk::Window::list_toplevels() {
@@ -408,20 +412,58 @@ mod gtk_tests {
         panic!("dialog not shown: {title}");
     }
 
-    fn set_dialog_text(dialog: &gtk::Dialog, value: &str) {
+    fn dialog_editor(dialog: &gtk::Dialog) -> gtk::TextView {
         let area = dialog.content_area();
         let scroll = area
             .last_child()
             .unwrap()
             .downcast::<gtk::ScrolledWindow>()
             .unwrap();
-        scroll
-            .child()
-            .unwrap()
-            .downcast::<gtk::TextView>()
-            .unwrap()
-            .buffer()
-            .set_text(value);
+        scroll.child().unwrap().downcast::<gtk::TextView>().unwrap()
+    }
+
+    fn set_dialog_text(dialog: &gtk::Dialog, value: &str) {
+        dialog_editor(dialog).buffer().set_text(value);
+    }
+
+    fn live_review(app: &gtk::Application) {
+        let tmp = tempfile::tempdir().unwrap();
+        let notes = tmp.path().join("notes");
+        let data = tmp.path().join("data");
+        std::fs::create_dir(&notes).unwrap();
+        let file = notes.join("potager.md");
+        let excerpt = "Dans mon potager fictif, je plante du basilic et je récolte des tomates.";
+        let original = format!("# Jardin\n\n{excerpt}\n");
+        std::fs::write(&file, &original).unwrap();
+        let ui = build(app, Some(&notes), data.clone(), codex::suggest);
+        ui.suggest.emit_clicked();
+        let preview = wait_dialog("Vérifier le texte à envoyer à Codex");
+        set_dialog_text(&preview, excerpt);
+        preview.response(gtk::ResponseType::Accept);
+        let review = wait_dialog_until("Valider les suggestions", Duration::from_secs(65));
+        assert!(!data.join("themes.json").exists());
+        let suggestions = text(&dialog_editor(&review));
+        let first = suggestions
+            .lines()
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap();
+        let accepted = format!("{first} — thème vérifié");
+        assert!(!original.to_lowercase().contains(&accepted.to_lowercase()));
+        set_dialog_text(&review, &accepted);
+        review.response(gtk::ResponseType::Accept);
+        ui.win.close();
+
+        let reopened = build(app, Some(&notes), data, synthetic_provider);
+        reopened.query.set_text(&accepted);
+        reopened.refresh();
+        assert_eq!(text(&reopened.source), original);
+        assert_eq!(
+            reopened.accepted.text(),
+            format!("Thèmes acceptés : {accepted}")
+        );
+        assert_eq!(std::fs::read_to_string(file).unwrap(), original);
+        reopened.win.close();
     }
 
     #[test]
@@ -503,5 +545,9 @@ mod gtk_tests {
         );
         review.response(gtk::ResponseType::Cancel);
         degraded.win.close();
+
+        if std::env::var("CARNET_ECHO_LIVE_GUI").as_deref() == Ok("1") {
+            live_review(&app);
+        }
     }
 }
