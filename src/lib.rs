@@ -1,4 +1,5 @@
 pub mod codex;
+pub mod community;
 pub mod library;
 
 mod isolation;
