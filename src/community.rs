@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::time::SystemTime;
 
+pub mod permissions;
 pub mod thread;
 
 /// How long a recipient blocks contact with a persona.
