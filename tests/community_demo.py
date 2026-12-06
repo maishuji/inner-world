@@ -130,20 +130,19 @@ class CommunityDemo(unittest.TestCase):
                         admit = wait_for(lambda: find("push button", ADMIT), process, diagnostics)
                         self.assertFalse(store.exists(), "unadmitted startup must not create a thread")
                         self.assertFalse(find("label", OPENING))
-                        self.assertFalse(find("push button", "Je suis d’accord"))
-                        self.assertFalse(find("push button", "Je ne suis pas d’accord"))
-                        self.assertFalse(find("push button", "Peux-tu préciser ?"))
-                        self.assertFalse(find("push button", "Supprimer le fil de démonstration et recommencer"))
+                        for control in ("Je suis d’accord", "Je ne suis pas d’accord", "Peux-tu préciser ?", "Supprimer le fil de démonstration et recommencer"):
+                            node = find("push button", control)
+                            self.assertTrue(node is None or not self._is_sensitive(node), control)
                         self.assertTrue(admit.get_action_iface().do_action(0))
                     else:
                         wait_for(lambda: find("label", "Persona bloquée."), process, diagnostics)
                         self.assertFalse(find("label", OPENING))
-                        self.assertFalse(find("push button", "Je suis d’accord"))
-                        self.assertFalse(find("push button", "Je ne suis pas d’accord"))
-                        self.assertFalse(find("push button", "Peux-tu préciser ?"))
-                        self.assertFalse(find("push button", "Supprimer le fil de démonstration et recommencer"))
+                        for control in ("Je suis d’accord", "Je ne suis pas d’accord", "Peux-tu préciser ?", "Supprimer le fil de démonstration et recommencer"):
+                            node = find("push button", control)
+                            self.assertTrue(node is None or not self._is_sensitive(node), control)
                         if run == 1:
-                            self.assertFalse(find("push button", ADMIT))
+                            admission = find("push button", ADMIT)
+                            self.assertTrue(admission is None or not self._is_sensitive(admission))
                             persisted_policy = json.loads(policy_path.read_text(encoding="utf-8"))
                             self.assertEqual(persisted_policy["personas"]["persona:synthetic-01"]["block"], "indefinitely")
                             self.assertTrue(store.is_file(), "blocked startup must preserve the thread")
@@ -154,7 +153,7 @@ class CommunityDemo(unittest.TestCase):
                     policy_before_reset = policy_path.read_bytes()
 
                     wait_for(
-                        lambda: find("label", "Persona simulée : persona:synthetic-01"),
+                        lambda: find("label", "Persona simulée : Rook — publication autorisé ; interruption non autorisée."),
                         process,
                         diagnostics,
                     )
@@ -186,6 +185,23 @@ class CommunityDemo(unittest.TestCase):
                     if run == 0:
                         for button in buttons.values():
                             self.assertTrue(self._is_sensitive(button))
+                        retry = wait_for(lambda: find("push button", "Réessayer de charger la politique"), process, diagnostics)
+                        valid_policy = policy_path.read_bytes()
+                        before_retry = store.read_bytes()
+                        invalid_policy = b"ambiguous policy is not permission"
+                        policy_path.write_bytes(invalid_policy)
+                        self.assertTrue(retry.get_action_iface().do_action(0))
+                        wait_for(lambda: next((node for node in descendants(app)
+                            if node.get_role_name() == "label" and "Impossible de charger" in node.get_name()), None), process, diagnostics)
+                        self.assertFalse(find("label", OPENING))
+                        for button in buttons.values():
+                            self.assertFalse(self._is_sensitive(button))
+                        self.assertEqual(policy_path.read_bytes(), invalid_policy)
+                        self.assertEqual(store.read_bytes(), before_retry)
+                        policy_path.write_bytes(valid_policy)
+                        self.assertTrue(retry.get_action_iface().do_action(0))
+                        wait_for(lambda: find("label", OPENING), process, diagnostics)
+                        wait_for(lambda: all(self._is_sensitive(button) for button in buttons.values()), process, diagnostics)
                         self.assertTrue(buttons["disagree"].get_action_iface().do_action(0))
                         wait_for(lambda: find("label", REPLY), process, diagnostics)
                         self.assertTrue(store.is_file(), "supplied reply creates the demo store")
@@ -198,6 +214,9 @@ class CommunityDemo(unittest.TestCase):
                         policy = json.loads(policy_path.read_text(encoding="utf-8"))
                         self.assertEqual(policy["personas"]["persona:synthetic-01"], {"nickname": "Rook", "admitted": True, "may_post": True, "may_interrupt": False, "block": "none"})
                         blocked = wait_for(lambda: find("push button", BLOCK), process, diagnostics)
+                        # Another window blocks before this stale Block control is clicked.
+                        policy["personas"]["persona:synthetic-01"]["block"] = "indefinitely"
+                        policy_path.write_text(json.dumps(policy), encoding="utf-8")
                         self.assertTrue(blocked.get_action_iface().do_action(0))
                         wait_for(lambda: find("label", "Persona bloquée."), process, diagnostics)
                         saved_policy = json.loads(policy_path.read_text(encoding="utf-8"))
