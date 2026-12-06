@@ -1,6 +1,10 @@
 //! Persisted, recipient-local admission and contact permissions.
 
 use crate::community::{Contact, ContactBlock, ContactBlocks};
+use serde::{
+    de::{MapAccess, Visitor},
+    Deserialize, Deserializer,
+};
 use serde_json::{Map, Value};
 use std::{
     collections::BTreeMap,
@@ -38,6 +42,7 @@ pub struct PersonaPolicy {
 }
 
 /// A snapshot of the recipient's persisted policy. Missing entries deny by default.
+/// Reload authoritative policy before each future delivery; evaluation does not refresh this snapshot.
 pub struct Policy {
     path: PathBuf,
     snapshot: Option<Vec<u8>>,
@@ -98,12 +103,12 @@ impl Policy {
         Ok(())
     }
 
-    /// Evaluate posting permission and current contact blocks at delivery time.
+    /// Evaluate this snapshot’s posting permission and supplied blocks at the given delivery time.
     pub fn allows_post(&self, persona_id: &str, at: SystemTime, blocks: &ContactBlocks) -> bool {
         self.permitted(persona_id, at, blocks, |p| p.may_post)
     }
 
-    /// Evaluate interruption permission and current contact blocks at delivery time.
+    /// Evaluate this snapshot’s interruption permission and supplied blocks at the given delivery time.
     pub fn allows_interruption(
         &self,
         persona_id: &str,
@@ -113,7 +118,9 @@ impl Policy {
         self.permitted(persona_id, at, blocks, |p| p.may_interrupt)
     }
 
-    /// Require every participant to be admitted and let `ContactBlocks` decide current block status.
+    /// Check admission and blocks only, using this snapshot and the supplied delivery time.
+    /// This does not grant action or sharing consent, nor automatically admit an introduced subject.
+    /// Reload authoritative policy for future deliveries.
     pub fn allows_contact(
         &self,
         contact: Contact<'_>,
@@ -186,7 +193,10 @@ fn with_directory_lock<T>(path: &Path, operation: impl FnOnce() -> io::Result<T>
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     let lock = fs::File::open(parent)?;
-    lock.lock()?;
+    lock.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => io::Error::from(io::ErrorKind::WouldBlock),
+        std::fs::TryLockError::Error(error) => error,
+    })?;
     let result = operation();
     let unlock_result = lock.unlock();
     match (result, unlock_result) {
@@ -221,81 +231,104 @@ fn encode(personas: &BTreeMap<String, PersonaPolicy>) -> io::Result<Vec<u8>> {
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyDocument {
+    version: u64,
+    #[serde(deserialize_with = "deserialize_personas")]
+    personas: BTreeMap<String, PersonaRecord>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersonaRecord {
+    nickname: String,
+    admitted: bool,
+    may_post: bool,
+    may_interrupt: bool,
+    block: BlockRecord,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BlockRecord {
+    Named(String),
+    Deadline(DeadlineRecord),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeadlineRecord {
+    until_seconds: u64,
+    until_nanos: u32,
+}
+
+fn deserialize_personas<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, PersonaRecord>, D::Error> {
+    struct PersonasVisitor;
+    impl<'de> Visitor<'de> for PersonasVisitor {
+        type Value = BTreeMap<String, PersonaRecord>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of unique persona IDs")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut personas = BTreeMap::new();
+            while let Some((id, record)) = map.next_entry::<String, PersonaRecord>()? {
+                if personas.insert(id, record).is_some() {
+                    return Err(serde::de::Error::custom("duplicate persona ID"));
+                }
+            }
+            Ok(personas)
+        }
+    }
+    deserializer.deserialize_map(PersonasVisitor)
+}
+
 fn decode(bytes: &[u8]) -> io::Result<BTreeMap<String, PersonaPolicy>> {
     let invalid = |message: &str| io::Error::new(io::ErrorKind::InvalidData, message);
-    let value: Value = serde_json::from_slice(bytes)
+    let document: PolicyDocument = serde_json::from_slice(bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    let root = value
-        .as_object()
-        .ok_or_else(|| invalid("policy must be an object"))?;
-    if root.len() != 2 || root.get("version").and_then(Value::as_u64) != Some(VERSION) {
-        return Err(invalid("unsupported or malformed policy schema"));
+    if document.version != VERSION {
+        return Err(invalid("unsupported policy version"));
     }
-    let records = root
-        .get("personas")
-        .and_then(Value::as_object)
-        .ok_or_else(|| invalid("personas must be an object"))?;
-    let mut personas = BTreeMap::new();
-    for (id, value) in records {
-        let record = value
-            .as_object()
-            .ok_or_else(|| invalid("persona policy must be an object"))?;
-        if record.len() != 5 {
-            return Err(invalid("persona policy has unknown or missing fields"));
-        }
-        let nickname = record
-            .get("nickname")
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid("nickname must be a string"))?;
-        let bool_field = |name| {
-            record
-                .get(name)
-                .and_then(Value::as_bool)
-                .ok_or_else(|| invalid("permission fields must be booleans"))
-        };
-        let block_value = record
-            .get("block")
-            .ok_or_else(|| invalid("block is required"))?;
-        let block = match block_value.as_str() {
-            Some("none") => PersonaBlock::None,
-            Some("indefinitely") => PersonaBlock::Indefinitely,
-            Some(_) => return Err(invalid("unknown block setting")),
-            None => {
-                let block = block_value
-                    .as_object()
-                    .ok_or_else(|| invalid("block must be none, indefinitely, or a deadline"))?;
-                if block.len() != 2 {
-                    return Err(invalid("deadline block has unknown or missing fields"));
+    document
+        .personas
+        .into_iter()
+        .map(|(id, record)| {
+            let block = match record.block {
+                BlockRecord::Named(name) => match name.as_str() {
+                    "none" => PersonaBlock::None,
+                    "indefinitely" => PersonaBlock::Indefinitely,
+                    _ => return Err(invalid("unknown block setting")),
+                },
+                BlockRecord::Deadline(deadline) => {
+                    if deadline.until_nanos >= 1_000_000_000 {
+                        return Err(invalid("block deadline nanos are invalid"));
+                    }
+                    let duration =
+                        std::time::Duration::new(deadline.until_seconds, deadline.until_nanos);
+                    PersonaBlock::Until(
+                        std::time::UNIX_EPOCH
+                            .checked_add(duration)
+                            .ok_or_else(|| invalid("block deadline is out of range"))?,
+                    )
                 }
-                let seconds = block
-                    .get("until_seconds")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| invalid("block deadline seconds are invalid"))?;
-                let nanos = block
-                    .get("until_nanos")
-                    .and_then(Value::as_u64)
-                    .filter(|n| *n < 1_000_000_000)
-                    .ok_or_else(|| invalid("block deadline nanos are invalid"))?;
-                let duration = std::time::Duration::new(seconds, nanos as u32);
-                PersonaBlock::Until(
-                    std::time::UNIX_EPOCH
-                        .checked_add(duration)
-                        .ok_or_else(|| invalid("block deadline is out of range"))?,
-                )
-            }
-        };
-        personas.insert(
-            id.clone(),
-            PersonaPolicy {
-                nickname: nickname.to_owned(),
-                admitted: bool_field("admitted")?,
-                may_post: bool_field("may_post")?,
-                may_interrupt: bool_field("may_interrupt")?,
-                block,
-            },
-        );
-    }
-    Ok(personas)
+            };
+            Ok((
+                id,
+                PersonaPolicy {
+                    nickname: record.nickname,
+                    admitted: record.admitted,
+                    may_post: record.may_post,
+                    may_interrupt: record.may_interrupt,
+                    block,
+                },
+            ))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -467,6 +500,248 @@ mod tests {
             assert!(Policy::load(&path).is_err());
             assert_eq!(fs::read(&path).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn duplicate_fields_and_ids_are_rejected_without_rewriting() {
+        let (_dir, path) = temp_store();
+        let record = r#"{"nickname":"P","admitted":true,"may_post":true,"may_interrupt":true,"block":"none"}"#;
+        let valid = format!(r#"{{"version":1,"personas":{{"p":{record}}}}}"#);
+        let mut cases = vec![
+            valid.replacen("\"version\":1", "\"version\":1,\"version\":1", 1),
+            valid.replacen("\"personas\":", "\"personas\":{},\"personas\":", 1),
+            format!(r#"{{"version":1,"personas":{{"p":{record},"p":{record}}}}}"#),
+        ];
+        for field in [
+            "\"nickname\":\"P\"",
+            "\"admitted\":true",
+            "\"may_post\":true",
+            "\"may_interrupt\":true",
+            "\"block\":\"none\"",
+        ] {
+            cases.push(valid.replace(field, &format!("{field},{field}")));
+        }
+        let timed = valid.replace("\"none\"", r#"{"until_seconds":10,"until_nanos":123}"#);
+        for field in ["\"until_seconds\":10", "\"until_nanos\":123"] {
+            cases.push(timed.replace(field, &format!("{field},{field}")));
+        }
+        for bytes in cases {
+            fs::write(&path, &bytes).unwrap();
+            assert!(Policy::load(&path).is_err(), "accepted {bytes}");
+            assert_eq!(fs::read(&path).unwrap(), bytes.as_bytes());
+        }
+    }
+
+    #[test]
+    fn permission_matrix_survives_reload_without_granting_action_consent() {
+        let (_dir, path) = temp_store();
+        let mut policy = Policy::load(&path).unwrap();
+        for (id, post, interrupt) in [
+            ("00", false, false),
+            ("01", false, true),
+            ("10", true, false),
+            ("11", true, true),
+        ] {
+            policy.set(id, entry(id, true, post, interrupt));
+        }
+        policy.save().unwrap();
+        let policy = Policy::load(&path).unwrap();
+        let blocks = ContactBlocks::default();
+        for (id, post, interrupt) in [
+            ("00", false, false),
+            ("01", false, true),
+            ("10", true, false),
+            ("11", true, true),
+        ] {
+            assert_eq!(policy.allows_post(id, UNIX_EPOCH, &blocks), post);
+            assert_eq!(
+                policy.allows_interruption(id, UNIX_EPOCH, &blocks),
+                interrupt
+            );
+            assert!(policy.allows_contact(Contact::Direct { sender: id }, UNIX_EPOCH, &blocks));
+        }
+    }
+
+    #[test]
+    fn every_indirect_role_requires_explicit_admission() {
+        let (_dir, path) = temp_store();
+        for denied in ["a", "b"] {
+            let mut policy = Policy::load(&path).unwrap();
+            for id in ["a", "b"] {
+                policy.set(id, entry(id, id != denied, true, true));
+            }
+            policy.save().unwrap();
+            let policy = Policy::load(&path).unwrap();
+            for contact in [
+                Contact::Relay {
+                    sender: "a",
+                    via: "b",
+                },
+                Contact::Introduction {
+                    introducer: "a",
+                    subject: "b",
+                },
+            ] {
+                assert!(!policy.allows_contact(contact, UNIX_EPOCH, &ContactBlocks::default()));
+                assert!(!policy.get(denied).unwrap().admitted);
+            }
+        }
+    }
+
+    #[test]
+    fn nanosecond_deadlines_are_exact_for_runtime_and_persisted_blocks_independently() {
+        let (_dir, path) = temp_store();
+        let deadline = UNIX_EPOCH + Duration::new(10, 123_456_789);
+        for persisted in [false, true] {
+            let mut policy = Policy::load(&path).unwrap();
+            let mut settings = entry("A", true, true, true);
+            let mut blocks = ContactBlocks::default();
+            if persisted {
+                settings.block = PersonaBlock::Until(deadline);
+            } else {
+                blocks.set("a", ContactBlock::Until(deadline));
+            }
+            policy.set("a", settings.clone());
+            policy.save().unwrap();
+            let policy = Policy::load(&path).unwrap();
+            assert_eq!(policy.get("a"), Some(&settings));
+            for (at, allowed) in [
+                (deadline - Duration::from_nanos(1), false),
+                (deadline, true),
+                (deadline + Duration::from_nanos(1), true),
+            ] {
+                assert_eq!(policy.allows_post("a", at, &blocks), allowed);
+                assert_eq!(policy.allows_interruption("a", at, &blocks), allowed);
+                assert_eq!(
+                    policy.allows_contact(Contact::Direct { sender: "a" }, at, &blocks),
+                    allowed
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn future_delivery_reloads_authoritative_admission() {
+        let (_dir, path) = temp_store();
+        let mut writer = Policy::load(&path).unwrap();
+        writer.set("a", entry("A", true, true, true));
+        writer.save().unwrap();
+        let snapshot = Policy::load(&path).unwrap();
+        writer.set("a", entry("A", false, true, true));
+        writer.save().unwrap();
+        let blocks = ContactBlocks::default();
+        assert!(snapshot.allows_post("a", UNIX_EPOCH, &blocks));
+        assert!(!Policy::load(&path)
+            .unwrap()
+            .allows_post("a", UNIX_EPOCH, &blocks));
+    }
+
+    #[test]
+    fn deleted_policy_is_not_resurrected_by_stale_snapshot() {
+        let (_dir, path) = temp_store();
+        let mut policy = Policy::load(&path).unwrap();
+        policy.save().unwrap();
+        fs::remove_file(&path).unwrap();
+        policy.set("a", entry("A", true, true, true));
+        assert!(policy.save().is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn concurrent_stale_snapshots_cannot_both_save() {
+        let (_dir, path) = temp_store();
+        let mut first = Policy::load(&path).unwrap();
+        let mut second = Policy::load(&path).unwrap();
+        first.set("a", entry("A", true, true, true));
+        second.set("b", entry("B", true, true, true));
+        let barrier = std::sync::Barrier::new(2);
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                barrier.wait();
+                first.save()
+            });
+            let b = scope.spawn(|| {
+                barrier.wait();
+                second.save()
+            });
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_ne!(a.is_ok(), b.is_ok());
+        let policy = Policy::load(&path).unwrap();
+        assert_ne!(policy.get("a").is_some(), policy.get("b").is_some());
+    }
+
+    #[test]
+    fn held_directory_lock_returns_would_block_without_mutation() {
+        let (dir, path) = temp_store();
+        let mut policy = Policy::load(&path).unwrap();
+        policy.save().unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let lock = fs::File::open(dir.path()).unwrap();
+        lock.lock().unwrap();
+        assert_eq!(
+            Policy::load(&path).err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(policy.save().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        lock.unlock().unwrap();
+        policy.save().unwrap();
+    }
+
+    #[test]
+    fn strict_schema_and_deadline_bounds_reject_without_rewriting() {
+        let (_dir, path) = temp_store();
+        let valid = r#"{"version":1,"personas":{"a":{"nickname":"A","admitted":true,"may_post":true,"may_interrupt":true,"block":{"until_seconds":10,"until_nanos":123}}}}"#;
+        let mut cases = vec![
+            r#"{"version":1}"#.to_owned(),
+            valid.replace(r#","block":{"until_seconds":10,"until_nanos":123}"#, ""),
+        ];
+        for field in [
+            "\"version\":1,",
+            "\"nickname\":\"A\",",
+            "\"admitted\":true,",
+            "\"may_post\":true,",
+            "\"may_interrupt\":true,",
+            "\"until_seconds\":10,",
+        ] {
+            cases.push(valid.replace(field, ""));
+        }
+        cases.push(valid.replace(",\"until_nanos\":123", ""));
+        cases.push(valid.replace("\"personas\"", "\"unknown\""));
+        for marker in [
+            "\"version\":1",
+            "\"nickname\":\"A\"",
+            "\"until_seconds\":10",
+        ] {
+            cases.push(valid.replace(marker, &format!("{marker},\"unknown\":true")));
+        }
+        cases.push(valid.replace("123", "1000000000"));
+        cases.push(valid.replace("10", "18446744073709551615"));
+        cases.push(valid.replace("123", "-1"));
+        cases.push(valid.replace("123", "1.5"));
+        for bytes in cases {
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(
+                Policy::load(&path).err().unwrap().kind(),
+                io::ErrorKind::InvalidData,
+                "{bytes}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes.as_bytes());
+        }
+        let mut policy = Policy::load(path.with_file_name("new.json")).unwrap();
+        policy.set(
+            "a",
+            PersonaPolicy {
+                block: PersonaBlock::Until(UNIX_EPOCH - Duration::from_nanos(1)),
+                ..entry("A", true, true, true)
+            },
+        );
+        assert_eq!(
+            policy.save().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(!path.with_file_name("new.json").exists());
     }
 
     #[test]
