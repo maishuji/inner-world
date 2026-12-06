@@ -186,15 +186,49 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let state = Rc::clone(&state);
         let update = update.clone();
         let status = status.clone();
-        discard.connect_clicked(move |_| match thread::discard(&path) {
-            Ok(()) => match thread::open(&path) {
-                Ok(fresh) => {
-                    *state.borrow_mut() = fresh;
-                    update();
+        let window = window.clone();
+        discard.connect_clicked(move |button| {
+            button.set_sensitive(false);
+            let confirmation = gtk::Dialog::builder()
+                .title("Confirmer la suppression")
+                .transient_for(&window)
+                .modal(true)
+                .destroy_with_parent(true)
+                .default_width(520)
+                .build();
+            let prompt = gtk::Label::new(Some(&format!(
+                "Supprimer le fil synthétique enregistré dans ce fichier ?\n{}\nSeul ce fichier de démonstration sera supprimé.",
+                path.display()
+            )));
+            prompt.set_wrap(true);
+            prompt.set_xalign(0.0);
+            confirmation.content_area().append(&prompt);
+            confirmation.add_button("Annuler", gtk::ResponseType::Cancel);
+            confirmation.add_button("Supprimer", gtk::ResponseType::Accept);
+            confirmation.set_default_response(gtk::ResponseType::Cancel);
+            let button = button.clone();
+            confirmation.connect_hide(move |_| button.set_sensitive(true));
+
+            let state = Rc::clone(&state);
+            let update = update.clone();
+            let status = status.clone();
+            let path = path.clone();
+            confirmation.connect_response(move |dialog, response| {
+                if response == gtk::ResponseType::Accept {
+                    match thread::discard(&path) {
+                        Ok(()) => match thread::open(&path) {
+                            Ok(fresh) => {
+                                *state.borrow_mut() = fresh;
+                                update();
+                            }
+                            Err(error) => status.set_text(&error_text(error)),
+                        },
+                        Err(error) => status.set_text(&error_text(error)),
+                    }
                 }
-                Err(error) => status.set_text(&error_text(error)),
-            },
-            Err(error) => status.set_text(&error_text(error)),
+                dialog.close();
+            });
+            confirmation.present();
         });
     }
     {
