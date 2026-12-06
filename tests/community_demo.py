@@ -171,7 +171,21 @@ class CommunityDemo(unittest.TestCase):
                                 process,
                                 diagnostics,
                             )
+                        before_discard = store.read_bytes()
                         self.assertTrue(discard.get_action_iface().do_action(0))
+                        wait_for(lambda: find("dialog", "Confirmer la suppression"), process, diagnostics)
+                        self.assertEqual(store.read_bytes(), before_discard)
+                        cancel = wait_for(lambda: find("push button", "Annuler") or find("push button", "Annuler Annuler"), process, diagnostics)
+                        self.assertTrue(cancel.get_action_iface().do_action(0))
+                        wait_for(lambda: find("dialog", "Confirmer la suppression") is None, process, diagnostics)
+                        self.assertEqual(store.read_bytes(), before_discard)
+                        self.assertIsNotNone(find("label", REPLY))
+                        wait_for(lambda: self._is_sensitive(discard), process, diagnostics)
+                        self.assertTrue(discard.get_action_iface().do_action(0))
+                        wait_for(lambda: find("dialog", "Confirmer la suppression"), process, diagnostics)
+                        confirm = wait_for(lambda: find("push button", "Supprimer") or find("push button", "Supprimer Supprimer"), process, diagnostics)
+                        self.assertTrue(confirm.get_action_iface().do_action(0))
+                        wait_for(lambda: find("dialog", "Confirmer la suppression") is None, process, diagnostics)
                         wait_for(lambda: find("label", OPENING), process, diagnostics)
                         wait_for(lambda: find("label", "Aucune réponse choisie."), process, diagnostics)
                         wait_for(

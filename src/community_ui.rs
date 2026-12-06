@@ -206,14 +206,19 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
             confirmation.add_button("Annuler", gtk::ResponseType::Cancel);
             confirmation.add_button("Supprimer", gtk::ResponseType::Accept);
             confirmation.set_default_response(gtk::ResponseType::Cancel);
-            let button = button.clone();
-            confirmation.connect_hide(move |_| button.set_sensitive(true));
+            let close_button = button.clone();
+            confirmation.connect_close_request(move |_| {
+                close_button.set_sensitive(true);
+                gtk::glib::Propagation::Proceed
+            });
+            let response_button = button.clone();
 
             let state = Rc::clone(&state);
             let update = update.clone();
             let status = status.clone();
             let path = path.clone();
             confirmation.connect_response(move |dialog, response| {
+                response_button.set_sensitive(true);
                 if response == gtk::ResponseType::Accept {
                     match thread::discard(&path) {
                         Ok(()) => match thread::open(&path) {
