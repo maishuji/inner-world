@@ -27,6 +27,7 @@ fn allowed(policy: &Policy) -> bool {
     policy.allows_post(PERSONA_ID, SystemTime::now(), &ContactBlocks::default())
 }
 
+/// Fresh policy check only; separate policy/thread locks are not an atomic delivery gate.
 fn permitted_reply(
     policy_path: &Path,
     thread_path: &Path,
@@ -37,6 +38,75 @@ fn permitted_reply(
         return Err("Persona non admise ou bloquée : réponse refusée.".into());
     }
     thread::reply(thread_path, selection).map_err(error_text)
+}
+
+fn admit_persona(policy_path: &Path) -> std::io::Result<()> {
+    let mut policy = Policy::load(policy_path)?;
+    let mut persona = policy.get(PERSONA_ID).cloned().unwrap_or(PersonaPolicy {
+        nickname: NICKNAME.into(),
+        admitted: false,
+        may_post: true,
+        may_interrupt: false,
+        block: PersonaBlock::None,
+    });
+    persona.admitted = true;
+    policy.set(PERSONA_ID, persona);
+    policy.save()
+}
+
+fn change_block(policy_path: &Path, displayed: PersonaBlock, unblock: bool) -> std::io::Result<()> {
+    let mut policy = Policy::load(policy_path)?;
+    let mut persona = policy
+        .get(PERSONA_ID)
+        .cloned()
+        .ok_or_else(|| std::io::Error::other("persona is not configured"))?;
+    if unblock && persona.block != displayed {
+        return Err(std::io::Error::other(
+            "Le blocage a changé ; rechargez avant de débloquer.",
+        ));
+    }
+    persona.block = if unblock {
+        PersonaBlock::None
+    } else {
+        PersonaBlock::Indefinitely
+    };
+    policy.set(PERSONA_ID, persona);
+    policy.save()
+}
+
+fn actively_blocked(block: PersonaBlock, at: SystemTime) -> bool {
+    use carnet_echo::community::{Contact, ContactBlock};
+    let mut blocks = ContactBlocks::default();
+    blocks.set(
+        PERSONA_ID,
+        match block {
+            PersonaBlock::None => ContactBlock::Unblocked,
+            PersonaBlock::Until(deadline) => ContactBlock::Until(deadline),
+            PersonaBlock::Indefinitely => ContactBlock::Indefinitely,
+        },
+    );
+    !blocks.allows(Contact::Direct { sender: PERSONA_ID }, at)
+}
+
+/// Policy and thread use separate locks: this is not an atomic transaction.
+/// A future provider delivery gate must coordinate policy checks with thread writes.
+fn permitted_reset(
+    policy_path: &Path,
+    thread_path: &Path,
+    displayed: &PersonaPolicy,
+) -> Result<Thread, String> {
+    let policy = Policy::load(policy_path).map_err(policy_error)?;
+    if !allowed(&policy)
+        || policy
+            .get(PERSONA_ID)
+            .is_none_or(|fresh| fresh.block != displayed.block)
+    {
+        return Err(
+            "Persona non admise, bloquée ou blocage modifié : réinitialisation refusée.".into(),
+        );
+    }
+    thread::discard(thread_path).map_err(error_text)?;
+    thread::open(thread_path).map_err(error_text)
 }
 
 fn show_startup_error(app: &gtk::Application, message: &str) {
@@ -118,6 +188,13 @@ fn display_thread(
         "Persona simulée : {} — publication {post} ; interruption {interrupt}.",
         settings.nickname
     ));
+    if let PersonaBlock::Until(deadline) = settings.block {
+        persona.set_text(&format!(
+            "{} Blocage jusqu’à {} (UTC).",
+            persona.text(),
+            chrono::DateTime::<chrono::Utc>::from(deadline).to_rfc3339()
+        ));
+    }
     if blocked {
         opening.set_text("");
         reply_label.set_text("");
@@ -163,7 +240,14 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
     let initial_policy = match Policy::load(&policy_path) {
         Ok(policy) => policy,
         Err(error) => {
-            show_startup_error(app, &policy_error(error));
+            show_startup_error(
+                app,
+                &format!(
+                    "Politique indisponible à l’emplacement exact {}. {} Préservez-le ou choisissez un autre dossier temporaire.",
+                    policy_path.display(),
+                    policy_error(error)
+                ),
+            );
             return;
         }
     };
@@ -228,6 +312,10 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         buttons.append(button);
     }
     layout.append(&buttons);
+    let admission_notice = gtk::Label::new(Some("Nouvelle persona : admettre Rook autorise uniquement la publication, sans interruption. Pour une persona existante, seule l’admission change ; ses droits et blocages sont conservés."));
+    admission_notice.set_wrap(true);
+    admission_notice.set_xalign(0.0);
+    layout.append(&admission_notice);
     let admit = gtk::Button::with_label("Admettre la persona simulée");
     let block = gtk::Button::with_label("Bloquer la persona");
     let retry = gtk::Button::with_label("Réessayer de charger la politique");
@@ -240,7 +328,9 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
 
     let state = Rc::new(RefCell::new(initial_thread));
     let settings = Rc::new(RefCell::new(initial_settings));
+    let block_intent = Rc::new(std::cell::Cell::new(false));
     let refresh = Rc::new({
+        let block_intent = block_intent.clone();
         let state = state.clone();
         let settings = settings.clone();
         let persona = persona.clone();
@@ -279,7 +369,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                 let permitted = allowed(&policy);
                 let blocked = current
                     .as_ref()
-                    .is_some_and(|p| p.block == PersonaBlock::Indefinitely);
+                    .is_some_and(|p| actively_blocked(p.block, SystemTime::now()));
                 *settings.borrow_mut() = current.clone();
                 if permitted {
                     match thread::open(&path) {
@@ -307,6 +397,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                 admit.set_visible(current.as_ref().is_none_or(|p| !p.admitted));
                 admit.set_sensitive(current.as_ref().is_none_or(|p| !p.admitted));
                 block.set_visible(current.as_ref().is_some_and(|p| p.admitted));
+                block_intent.set(blocked);
                 block.set_label(if blocked {
                     "Débloquer la persona"
                 } else {
@@ -324,24 +415,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let status = status.clone();
         let refresh = refresh.clone();
         admit.connect_clicked(move |_| {
-            let result = (|| {
-                let mut policy = Policy::load(&policy_path)?;
-                if policy.get(PERSONA_ID).is_some_and(|p| p.admitted) {
-                    return Err(std::io::Error::other("persona already configured"));
-                }
-                policy.set(
-                    PERSONA_ID,
-                    PersonaPolicy {
-                        nickname: NICKNAME.into(),
-                        admitted: true,
-                        may_post: true,
-                        may_interrupt: false,
-                        block: PersonaBlock::None,
-                    },
-                );
-                policy.save()?;
-                Ok(())
-            })();
+            let result = admit_persona(&policy_path);
             match result {
                 Ok(()) => refresh(),
                 Err(error) => {
@@ -355,21 +429,16 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let policy_path = policy_path.clone();
         let status = status.clone();
         let refresh = refresh.clone();
+        let settings = settings.clone();
+        let block_intent = block_intent.clone();
         block.connect_clicked(move |_| {
-            let result = (|| {
-                let mut policy = Policy::load(&policy_path)?;
-                let mut persona = policy
-                    .get(PERSONA_ID)
-                    .cloned()
-                    .ok_or_else(|| std::io::Error::other("persona is not configured"))?;
-                persona.block = if persona.block == PersonaBlock::Indefinitely {
-                    PersonaBlock::None
-                } else {
-                    PersonaBlock::Indefinitely
-                };
-                policy.set(PERSONA_ID, persona);
-                policy.save()
-            })();
+            let displayed = settings.borrow().as_ref().map(|p| p.block);
+            let Some(displayed) = displayed else {
+                refresh();
+                return;
+            };
+            let unblock = block_intent.get();
+            let result = change_block(&policy_path, displayed, unblock);
             match result {
                 Ok(()) => refresh(),
                 Err(error) => {
@@ -380,13 +449,8 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         });
     }
     {
-        let policy_path = policy_path.clone();
-        let status = status.clone();
         let refresh = refresh.clone();
-        retry.connect_clicked(move |_| match Policy::load(&policy_path) {
-            Ok(_) => refresh(),
-            Err(error) => status.set_text(&policy_error(error)),
-        });
+        retry.connect_clicked(move |_| refresh());
     }
     for (button, selection) in [
         (agree, SuppliedReply::Agree),
@@ -419,24 +483,42 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let window = window.clone();
         let path = path.clone();
         let policy_path = policy_path.clone();
+        let settings = settings.clone();
         discard.connect_clicked(move |button| {
+            let Some(displayed) = settings.borrow().clone() else { refresh(); return; };
             button.set_sensitive(false);
             let dialog = gtk::Dialog::builder().title("Confirmer la suppression").transient_for(&window).modal(true).destroy_with_parent(true).default_width(520).build();
             let prompt = gtk::Label::new(Some(&format!("Supprimer le fil synthétique enregistré dans ce fichier ?\n{}\nSeul ce fichier de démonstration sera supprimé.", path.display())));
-            prompt.set_wrap(true); prompt.set_xalign(0.0); dialog.content_area().append(&prompt);
-            dialog.add_button("Annuler", gtk::ResponseType::Cancel); dialog.add_button("Supprimer", gtk::ResponseType::Accept); dialog.set_default_response(gtk::ResponseType::Cancel);
-            let button_close = button.clone(); dialog.connect_close_request(move |_| { button_close.set_sensitive(true); gtk::glib::Propagation::Proceed });
-            let button_response = button.clone(); let state = state.clone(); let refresh = refresh.clone(); let status = status.clone(); let path = path.clone(); let policy_path = policy_path.clone();
+            prompt.set_wrap(true);
+            prompt.set_xalign(0.0);
+            dialog.content_area().append(&prompt);
+            dialog.add_button("Annuler", gtk::ResponseType::Cancel);
+            dialog.add_button("Supprimer", gtk::ResponseType::Accept);
+            dialog.set_default_response(gtk::ResponseType::Cancel);
+            let button_close = button.clone();
+            dialog.connect_close_request(move |_| {
+                button_close.set_sensitive(true);
+                gtk::glib::Propagation::Proceed
+            });
+            let button_response = button.clone();
+            let state = state.clone();
+            let refresh = refresh.clone();
+            let status = status.clone();
+            let path = path.clone();
+            let policy_path = policy_path.clone();
             dialog.connect_response(move |dialog, response| {
                 button_response.set_sensitive(true);
                 if response == gtk::ResponseType::Accept {
-                    match Policy::load(&policy_path) {
-                        Ok(policy) if allowed(&policy) => match thread::discard(&path) {
-                            Ok(()) => match thread::open(&path) { Ok(thread) => { *state.borrow_mut() = Some(thread); refresh(); }, Err(error) => { *state.borrow_mut() = None; refresh(); status.set_text(&error_text(error)); } },
-                            Err(error) => { refresh(); status.set_text(&error_text(error)); }
-                        },
-                        Ok(_) => { *state.borrow_mut() = None; refresh(); status.set_text("Persona non admise ou bloquée : réinitialisation refusée."); }
-                        Err(error) => { *state.borrow_mut() = None; refresh(); status.set_text(&policy_error(error)); }
+                    match permitted_reset(&policy_path, &path, &displayed) {
+                        Ok(thread) => {
+                            *state.borrow_mut() = Some(thread);
+                            refresh();
+                        }
+                        Err(error) => {
+                            *state.borrow_mut() = None;
+                            refresh();
+                            status.set_text(&error);
+                        }
                     }
                 }
                 dialog.close();
@@ -455,6 +537,149 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
 mod tests {
     use super::*;
     use std::fs;
+
+    fn seeded(path: &Path, block: PersonaBlock) -> PersonaPolicy {
+        let settings = PersonaPolicy {
+            nickname: "Custom".into(),
+            admitted: false,
+            may_post: false,
+            may_interrupt: true,
+            block,
+        };
+        let mut policy = Policy::load(path).unwrap();
+        policy.set(PERSONA_ID, settings.clone());
+        policy.set("unrelated", settings.clone());
+        policy.save().unwrap();
+        settings
+    }
+
+    #[test]
+    fn revoked_reply_and_changed_block_reset_leave_thread_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(POLICY_NAME);
+        let store = dir.path().join(STORE_NAME);
+        admit_persona(&path).unwrap();
+        let displayed = Policy::load(&path)
+            .unwrap()
+            .get(PERSONA_ID)
+            .unwrap()
+            .clone();
+        thread::open(&store).unwrap();
+        let original = fs::read(&store).unwrap();
+        let mut policy = Policy::load(&path).unwrap();
+        let mut fresh = displayed.clone();
+        fresh.may_post = false;
+        policy.set(PERSONA_ID, fresh.clone());
+        policy.save().unwrap();
+        assert!(permitted_reply(&path, &store, SuppliedReply::Agree).is_err());
+        assert_eq!(fs::read(&store).unwrap(), original);
+        // An expired block still differs from the block shown when the dialog opened.
+        fresh.may_post = true;
+        fresh.block = PersonaBlock::Until(std::time::UNIX_EPOCH + std::time::Duration::new(1, 123));
+        policy.set(PERSONA_ID, fresh);
+        policy.save().unwrap();
+        assert!(allowed(&Policy::load(&path).unwrap()));
+        assert!(permitted_reset(&path, &store, &displayed).is_err());
+        assert_eq!(fs::read(&store).unwrap(), original);
+    }
+
+    #[test]
+    fn timed_block_uses_exact_contact_deadline_and_matching_unblock_preserves_rights() {
+        let deadline = std::time::UNIX_EPOCH + std::time::Duration::new(4_000_000_000, 123);
+        assert!(actively_blocked(
+            PersonaBlock::Until(deadline),
+            deadline - std::time::Duration::from_nanos(1)
+        ));
+        assert!(!actively_blocked(PersonaBlock::Until(deadline), deadline));
+        for block in [PersonaBlock::Indefinitely, PersonaBlock::Until(deadline)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(POLICY_NAME);
+            let original = seeded(&path, block);
+            change_block(&path, block, true).unwrap();
+            let mut expected = original.clone();
+            expected.block = PersonaBlock::None;
+            let policy = Policy::load(&path).unwrap();
+            assert_eq!(policy.get(PERSONA_ID), Some(&expected));
+            assert_eq!(policy.get("unrelated"), Some(&original));
+        }
+    }
+
+    #[test]
+    fn new_admission_grants_post_only_and_reset_can_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(POLICY_NAME);
+        admit_persona(&path).unwrap();
+        let policy = Policy::load(&path).unwrap();
+        let displayed = policy.get(PERSONA_ID).unwrap();
+        assert_eq!(
+            displayed,
+            &PersonaPolicy {
+                nickname: NICKNAME.into(),
+                admitted: true,
+                may_post: true,
+                may_interrupt: false,
+                block: PersonaBlock::None
+            }
+        );
+        let store = dir.path().join(STORE_NAME);
+        thread::open(&store).unwrap();
+        thread::reply(&store, SuppliedReply::Agree).unwrap();
+        assert!(permitted_reset(&path, &store, displayed)
+            .unwrap()
+            .reply
+            .is_none());
+    }
+
+    #[test]
+    fn admission_preserves_existing_rights_blocks_and_other_personas() {
+        for block in [
+            PersonaBlock::Indefinitely,
+            PersonaBlock::Until(
+                std::time::UNIX_EPOCH + std::time::Duration::new(4_000_000_000, 123_456_789),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(POLICY_NAME);
+            let original = seeded(&path, block);
+            admit_persona(&path).unwrap();
+            let policy = Policy::load(&path).unwrap();
+            let mut expected = original.clone();
+            expected.admitted = true;
+            assert_eq!(policy.get(PERSONA_ID), Some(&expected));
+            assert_eq!(policy.get("unrelated"), Some(&original));
+        }
+    }
+
+    #[test]
+    fn stale_block_sets_indefinite_instead_of_toggling_fresh_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(POLICY_NAME);
+        let mut expected = seeded(&path, PersonaBlock::Indefinitely);
+        change_block(&path, PersonaBlock::None, false).unwrap();
+        expected.block = PersonaBlock::Indefinitely;
+        assert_eq!(
+            Policy::load(&path).unwrap().get(PERSONA_ID),
+            Some(&expected)
+        );
+    }
+
+    #[test]
+    fn stale_unblock_rejects_changed_nanosecond_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(POLICY_NAME);
+        let deadline = std::time::UNIX_EPOCH + std::time::Duration::new(4_000_000_000, 123);
+        let original = seeded(&path, PersonaBlock::Until(deadline));
+        assert!(change_block(
+            &path,
+            PersonaBlock::Until(deadline + std::time::Duration::from_nanos(1)),
+            true
+        )
+        .is_err());
+        assert_eq!(
+            Policy::load(&path).unwrap().get(PERSONA_ID),
+            Some(&original)
+        );
+    }
 
     #[test]
     #[ignore = "requires a desktop display"]
@@ -490,6 +715,7 @@ mod tests {
             },
         );
         policy.save().expect("admit synthetic persona");
+        thread::open(&thread_path).expect("load the thread after admission, as the screen does");
         button.emit_clicked();
         assert_eq!(
             state.borrow().as_ref().and_then(Thread::reply_text),
