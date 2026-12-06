@@ -33,12 +33,59 @@ fn connect_reply_button(
     });
 }
 
+fn show_startup_error(app: &gtk::Application, message: &str) {
+    let window = gtk::ApplicationWindow::builder()
+        .application(app)
+        .title("Carnet Echo — erreur de démonstration")
+        .default_width(520)
+        .default_height(180)
+        .build();
+    let layout = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    layout.set_margin_top(20);
+    layout.set_margin_bottom(20);
+    layout.set_margin_start(20);
+    layout.set_margin_end(20);
+    let label = gtk::Label::new(Some(message));
+    label.set_wrap(true);
+    label.set_xalign(0.0);
+    layout.append(&label);
+    let close = gtk::Button::with_label("Fermer");
+    layout.append(&close);
+    window.set_child(Some(&layout));
+    close.connect_clicked({
+        let window = window.clone();
+        move |_| window.close()
+    });
+    window.present();
+}
+
+fn open_error_text(path: &Path, error: ThreadError) -> String {
+    format!(
+        "Impossible d’ouvrir le fil de démonstration à l’emplacement exact {}. {}",
+        path.display(),
+        error_text(error)
+    )
+}
+
 pub(crate) fn build(app: &gtk::Application, directory: &Path) {
+    let directory = match directory.canonicalize() {
+        Ok(directory) => directory,
+        Err(error) => {
+            show_startup_error(
+                app,
+                &format!(
+                    "Impossible de résoudre le dossier Community choisi ({}): {error}. Vérifiez que le dossier existe et reste accessible.",
+                    directory.display()
+                ),
+            );
+            return;
+        }
+    };
     let path = directory.join(STORE_NAME);
     let initial = match thread::open(&path) {
         Ok(thread) => thread,
         Err(error) => {
-            eprintln!("{}", error_text(error));
+            show_startup_error(app, &open_error_text(&path, error));
             return;
         }
     };
@@ -68,6 +115,11 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
     status.set_wrap(true);
     status.set_xalign(0.0);
     layout.append(&heading);
+    let store_path = gtk::Label::new(Some(&format!("Fichier d’état exact : {}", path.display())));
+    store_path.set_selectable(true);
+    store_path.set_wrap(true);
+    store_path.set_xalign(0.0);
+    layout.append(&store_path);
     layout.append(&persona);
     layout.append(&opening);
     layout.append(&reply_label);
@@ -158,10 +210,8 @@ mod tests {
 
     #[test]
     #[ignore = "requires a desktop display"]
-    fn supplied_reply_button_persists_and_reopening_the_screen_reads_it() {
-        if gtk::init().is_err() {
-            return;
-        }
+    fn reply_button_handler_persists_choice_for_reopening() {
+        gtk::init().expect("GTK must initialize for this display-dependent test");
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join(STORE_NAME);
         let initial = thread::open(&path).expect("open fixture");
@@ -183,5 +233,16 @@ mod tests {
         );
         let reopened = thread::open(&path).expect("reopen fixture");
         assert_eq!(reopened, *state.borrow());
+    }
+
+    #[test]
+    fn store_open_error_includes_exact_path_and_recovery_guidance() {
+        let path = Path::new("/tmp/community-demo-thread.json");
+        let message = open_error_text(
+            path,
+            ThreadError::Io(std::io::Error::other("permission denied")),
+        );
+        assert!(message.contains("/tmp/community-demo-thread.json"));
+        assert!(message.contains("Vérifiez les droits d’écriture"));
     }
 }
