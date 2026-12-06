@@ -1,12 +1,15 @@
-use carnet_echo::community::thread::{self, SuppliedReply, ThreadError};
-use gtk::prelude::*;
-use std::{
-    cell::RefCell,
-    path::{Path, PathBuf},
-    rc::Rc,
+use carnet_echo::community::{
+    permissions::{PersonaBlock, PersonaPolicy, Policy},
+    thread::{self, SuppliedReply, Thread, ThreadError},
+    ContactBlocks,
 };
+use gtk::prelude::*;
+use std::{cell::RefCell, path::Path, rc::Rc, time::SystemTime};
 
 const STORE_NAME: &str = "community-demo-thread.json";
+const POLICY_NAME: &str = "community-demo-permissions.json";
+const PERSONA_ID: &str = "persona:synthetic-01";
+const NICKNAME: &str = "Rook";
 
 fn error_text(error: ThreadError) -> String {
     match error {
@@ -16,21 +19,24 @@ fn error_text(error: ThreadError) -> String {
     }
 }
 
-fn connect_reply_button(
-    button: &gtk::Button,
+fn policy_error(error: std::io::Error) -> String {
+    format!("Impossible de charger ou mettre à jour la politique ({error}). Le fil reste fermé ; réessayez après vérification du fichier et de son accès.")
+}
+
+fn allowed(policy: &Policy) -> bool {
+    policy.allows_post(PERSONA_ID, SystemTime::now(), &ContactBlocks::default())
+}
+
+fn permitted_reply(
+    policy_path: &Path,
+    thread_path: &Path,
     selection: SuppliedReply,
-    path: PathBuf,
-    state: Rc<RefCell<thread::Thread>>,
-    status: gtk::Label,
-    update: Rc<dyn Fn()>,
-) {
-    button.connect_clicked(move |_| match thread::reply(&path, selection) {
-        Ok(updated) => {
-            *state.borrow_mut() = updated;
-            update();
-        }
-        Err(error) => status.set_text(&error_text(error)),
-    });
+) -> Result<Thread, String> {
+    let policy = Policy::load(policy_path).map_err(policy_error)?;
+    if !allowed(&policy) {
+        return Err("Persona non admise ou bloquée : réponse refusée.".into());
+    }
+    thread::reply(thread_path, selection).map_err(error_text)
 }
 
 fn show_startup_error(app: &gtk::Application, message: &str) {
@@ -67,27 +73,112 @@ fn open_error_text(path: &Path, error: ThreadError) -> String {
     )
 }
 
+struct ThreadWidgets<'a> {
+    persona: &'a gtk::Label,
+    opening: &'a gtk::Label,
+    reply_label: &'a gtk::Label,
+    status: &'a gtk::Label,
+    replies: &'a [gtk::Button; 3],
+}
+
+fn display_thread(
+    thread: Option<&Thread>,
+    widgets: &ThreadWidgets<'_>,
+    blocked: bool,
+    permissions: Option<&PersonaPolicy>,
+) {
+    let ThreadWidgets {
+        persona,
+        opening,
+        reply_label,
+        status,
+        replies,
+    } = widgets;
+    let Some(settings) = permissions else {
+        persona.set_text("Persona non admise.");
+        opening.set_text("");
+        reply_label.set_text("");
+        status.set_text("Politique indisponible : contenu fermé.");
+        replies
+            .iter()
+            .for_each(|button| button.set_sensitive(false));
+        return;
+    };
+    let interrupt = if settings.may_interrupt {
+        "autorisée"
+    } else {
+        "non autorisée"
+    };
+    let post = if settings.may_post {
+        "autorisé"
+    } else {
+        "non autorisé"
+    };
+    persona.set_text(&format!(
+        "Persona simulée : {} — publication {post} ; interruption {interrupt}.",
+        settings.nickname
+    ));
+    if blocked {
+        opening.set_text("");
+        reply_label.set_text("");
+        status.set_text("Persona bloquée.");
+        replies
+            .iter()
+            .for_each(|button| button.set_sensitive(false));
+        return;
+    }
+    let Some(thread) = thread else {
+        opening.set_text("");
+        reply_label.set_text("");
+        status.set_text("Le fil n’est pas chargé.");
+        replies
+            .iter()
+            .for_each(|button| button.set_sensitive(false));
+        return;
+    };
+    opening.set_text(&format!("Ouverture : {}", thread.opening_text()));
+    if let Some(reply) = thread.reply_text() {
+        reply_label.set_text(&format!("Réponse choisie : {reply}"));
+        status.set_text("Réponse enregistrée dans le dossier explicitement choisi.");
+    } else {
+        reply_label.set_text("");
+        status.set_text("Aucune réponse choisie.");
+    }
+    let available = thread.reply.is_none();
+    replies
+        .iter()
+        .for_each(|button| button.set_sensitive(available));
+}
+
 pub(crate) fn build(app: &gtk::Application, directory: &Path) {
     let directory = match directory.canonicalize() {
         Ok(directory) => directory,
         Err(error) => {
-            show_startup_error(
-                app,
-                &format!(
-                    "Impossible de résoudre le dossier Community choisi ({}): {error}. Vérifiez que le dossier existe et reste accessible.",
-                    directory.display()
-                ),
-            );
+            show_startup_error(app, &format!("Impossible de résoudre le dossier Community choisi ({}): {error}. Vérifiez que le dossier existe et reste accessible.", directory.display()));
             return;
         }
     };
     let path = directory.join(STORE_NAME);
-    let initial = match thread::open(&path) {
-        Ok(thread) => thread,
+    let policy_path = directory.join(POLICY_NAME);
+    let initial_policy = match Policy::load(&policy_path) {
+        Ok(policy) => policy,
         Err(error) => {
-            show_startup_error(app, &open_error_text(&path, error));
+            show_startup_error(app, &policy_error(error));
             return;
         }
+    };
+    let initial_settings = initial_policy.get(PERSONA_ID).cloned();
+    let initial_allowed = allowed(&initial_policy);
+    let initial_thread = if initial_allowed {
+        match thread::open(&path) {
+            Ok(thread) => Some(thread),
+            Err(error) => {
+                show_startup_error(app, &open_error_text(&path, error));
+                return;
+            }
+        }
+    } else {
+        None
     };
     let window = gtk::ApplicationWindow::builder()
         .application(app)
@@ -103,6 +194,10 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
     let heading = gtk::Label::new(Some("Fil synthétique — démonstration locale"));
     heading.add_css_class("title-2");
     heading.set_xalign(0.0);
+    let store_path = gtk::Label::new(Some(&format!("Fichier d’état exact : {}", path.display())));
+    store_path.set_selectable(true);
+    store_path.set_wrap(true);
+    store_path.set_xalign(0.0);
     let persona = gtk::Label::new(None);
     persona.set_xalign(0.0);
     let opening = gtk::Label::new(None);
@@ -111,167 +206,325 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
     let reply_label = gtk::Label::new(None);
     reply_label.set_wrap(true);
     reply_label.set_xalign(0.0);
-    let status = gtk::Label::new(Some("Aucune réponse choisie."));
+    let status = gtk::Label::new(None);
     status.set_wrap(true);
     status.set_xalign(0.0);
-    layout.append(&heading);
-    let store_path = gtk::Label::new(Some(&format!("Fichier d’état exact : {}", path.display())));
-    store_path.set_selectable(true);
-    store_path.set_wrap(true);
-    store_path.set_xalign(0.0);
-    layout.append(&store_path);
-    layout.append(&persona);
-    layout.append(&opening);
-    layout.append(&reply_label);
-    layout.append(&status);
+    for widget in [
+        &heading,
+        &store_path,
+        &persona,
+        &opening,
+        &reply_label,
+        &status,
+    ] {
+        layout.append(widget);
+    }
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let agree = gtk::Button::with_label("Je suis d’accord");
     let disagree = gtk::Button::with_label("Je ne suis pas d’accord");
     let ask_more = gtk::Button::with_label("Peux-tu préciser ?");
-    buttons.append(&agree);
-    buttons.append(&disagree);
-    buttons.append(&ask_more);
+    let replies = [agree.clone(), disagree.clone(), ask_more.clone()];
+    for button in &replies {
+        buttons.append(button);
+    }
     layout.append(&buttons);
+    let admit = gtk::Button::with_label("Admettre la persona simulée");
+    let block = gtk::Button::with_label("Bloquer la persona");
+    let retry = gtk::Button::with_label("Réessayer de charger la politique");
     let discard = gtk::Button::with_label("Supprimer le fil de démonstration et recommencer");
-    layout.append(&discard);
     let stop = gtk::Button::with_label("Arrêter");
-    layout.append(&stop);
+    for button in [&admit, &block, &retry, &discard, &stop] {
+        layout.append(button);
+    }
     window.set_child(Some(&layout));
 
-    let state = Rc::new(RefCell::new(initial));
-    let update: Rc<dyn Fn()> = Rc::new({
-        let state = Rc::clone(&state);
+    let state = Rc::new(RefCell::new(initial_thread));
+    let settings = Rc::new(RefCell::new(initial_settings));
+    let refresh = Rc::new({
+        let state = state.clone();
+        let settings = settings.clone();
         let persona = persona.clone();
         let opening = opening.clone();
         let reply_label = reply_label.clone();
         let status = status.clone();
-        let agree = agree.clone();
-        let disagree = disagree.clone();
-        let ask_more = ask_more.clone();
-        move || {
-            let current = state.borrow();
-            persona.set_text(&format!("Persona simulée : {}", current.persona_id));
-            opening.set_text(&format!("Ouverture : {}", current.opening_text()));
-            if let Some(reply) = current.reply_text() {
-                reply_label.set_text(&format!("Réponse choisie : {reply}"));
-                status.set_text("Réponse enregistrée dans le dossier explicitement choisi.");
-            } else {
-                reply_label.set_text("");
-                status.set_text("Aucune réponse choisie.");
+        let replies = replies.clone();
+        let admit = admit.clone();
+        let block = block.clone();
+        let discard = discard.clone();
+        let path = path.clone();
+        let policy_path = policy_path.clone();
+        move || match Policy::load(&policy_path) {
+            Err(error) => {
+                *settings.borrow_mut() = None;
+                *state.borrow_mut() = None;
+                display_thread(
+                    None,
+                    &ThreadWidgets {
+                        persona: &persona,
+                        opening: &opening,
+                        reply_label: &reply_label,
+                        status: &status,
+                        replies: &replies,
+                    },
+                    false,
+                    None,
+                );
+                status.set_text(&policy_error(error));
+                admit.set_sensitive(false);
+                block.set_sensitive(false);
+                discard.set_sensitive(false);
             }
-            let available = current.reply.is_none();
-            agree.set_sensitive(available);
-            disagree.set_sensitive(available);
-            ask_more.set_sensitive(available);
+            Ok(policy) => {
+                let current = policy.get(PERSONA_ID).cloned();
+                let permitted = allowed(&policy);
+                let blocked = current
+                    .as_ref()
+                    .is_some_and(|p| p.block == PersonaBlock::Indefinitely);
+                *settings.borrow_mut() = current.clone();
+                if permitted {
+                    match thread::open(&path) {
+                        Ok(thread) => *state.borrow_mut() = Some(thread),
+                        Err(error) => {
+                            *state.borrow_mut() = None;
+                            status.set_text(&error_text(error));
+                        }
+                    }
+                } else {
+                    *state.borrow_mut() = None;
+                }
+                display_thread(
+                    state.borrow().as_ref(),
+                    &ThreadWidgets {
+                        persona: &persona,
+                        opening: &opening,
+                        reply_label: &reply_label,
+                        status: &status,
+                        replies: &replies,
+                    },
+                    blocked,
+                    current.as_ref(),
+                );
+                admit.set_visible(current.as_ref().is_none_or(|p| !p.admitted));
+                admit.set_sensitive(current.as_ref().is_none_or(|p| !p.admitted));
+                block.set_visible(current.as_ref().is_some_and(|p| p.admitted));
+                block.set_label(if blocked {
+                    "Débloquer la persona"
+                } else {
+                    "Bloquer la persona"
+                });
+                block.set_sensitive(current.as_ref().is_some_and(|p| p.admitted));
+                discard.set_sensitive(permitted && state.borrow().is_some());
+            }
         }
     });
-    update();
+    refresh();
 
+    {
+        let policy_path = policy_path.clone();
+        let status = status.clone();
+        let refresh = refresh.clone();
+        admit.connect_clicked(move |_| {
+            let result = (|| {
+                let mut policy = Policy::load(&policy_path)?;
+                if policy.get(PERSONA_ID).is_some_and(|p| p.admitted) {
+                    return Err(std::io::Error::other("persona already configured"));
+                }
+                policy.set(
+                    PERSONA_ID,
+                    PersonaPolicy {
+                        nickname: NICKNAME.into(),
+                        admitted: true,
+                        may_post: true,
+                        may_interrupt: false,
+                        block: PersonaBlock::None,
+                    },
+                );
+                policy.save()?;
+                Ok(())
+            })();
+            match result {
+                Ok(()) => refresh(),
+                Err(error) => {
+                    refresh();
+                    status.set_text(&policy_error(error));
+                }
+            }
+        });
+    }
+    {
+        let policy_path = policy_path.clone();
+        let status = status.clone();
+        let refresh = refresh.clone();
+        block.connect_clicked(move |_| {
+            let result = (|| {
+                let mut policy = Policy::load(&policy_path)?;
+                let mut persona = policy
+                    .get(PERSONA_ID)
+                    .cloned()
+                    .ok_or_else(|| std::io::Error::other("persona is not configured"))?;
+                persona.block = if persona.block == PersonaBlock::Indefinitely {
+                    PersonaBlock::None
+                } else {
+                    PersonaBlock::Indefinitely
+                };
+                policy.set(PERSONA_ID, persona);
+                policy.save()
+            })();
+            match result {
+                Ok(()) => refresh(),
+                Err(error) => {
+                    refresh();
+                    status.set_text(&policy_error(error));
+                }
+            }
+        });
+    }
+    {
+        let policy_path = policy_path.clone();
+        let status = status.clone();
+        let refresh = refresh.clone();
+        retry.connect_clicked(move |_| match Policy::load(&policy_path) {
+            Ok(_) => refresh(),
+            Err(error) => status.set_text(&policy_error(error)),
+        });
+    }
     for (button, selection) in [
         (agree, SuppliedReply::Agree),
         (disagree, SuppliedReply::Disagree),
         (ask_more, SuppliedReply::AskMore),
     ] {
-        connect_reply_button(
-            &button,
-            selection,
-            path.clone(),
-            Rc::clone(&state),
-            status.clone(),
-            Rc::clone(&update),
+        let policy_path = policy_path.clone();
+        let path = path.clone();
+        let state = state.clone();
+        let status = status.clone();
+        let refresh = refresh.clone();
+        button.connect_clicked(
+            move |_| match permitted_reply(&policy_path, &path, selection) {
+                Ok(thread) => {
+                    *state.borrow_mut() = Some(thread);
+                    refresh();
+                }
+                Err(error) => {
+                    *state.borrow_mut() = None;
+                    refresh();
+                    status.set_text(&error);
+                }
+            },
         );
     }
-
     {
-        let state = Rc::clone(&state);
-        let update = update.clone();
+        let state = state.clone();
+        let refresh = refresh.clone();
         let status = status.clone();
         let window = window.clone();
+        let path = path.clone();
+        let policy_path = policy_path.clone();
         discard.connect_clicked(move |button| {
             button.set_sensitive(false);
-            let confirmation = gtk::Dialog::builder()
-                .title("Confirmer la suppression")
-                .transient_for(&window)
-                .modal(true)
-                .destroy_with_parent(true)
-                .default_width(520)
-                .build();
-            let prompt = gtk::Label::new(Some(&format!(
-                "Supprimer le fil synthétique enregistré dans ce fichier ?\n{}\nSeul ce fichier de démonstration sera supprimé.",
-                path.display()
-            )));
-            prompt.set_wrap(true);
-            prompt.set_xalign(0.0);
-            confirmation.content_area().append(&prompt);
-            confirmation.add_button("Annuler", gtk::ResponseType::Cancel);
-            confirmation.add_button("Supprimer", gtk::ResponseType::Accept);
-            confirmation.set_default_response(gtk::ResponseType::Cancel);
-            let close_button = button.clone();
-            confirmation.connect_close_request(move |_| {
-                close_button.set_sensitive(true);
-                gtk::glib::Propagation::Proceed
-            });
-            let response_button = button.clone();
-
-            let state = Rc::clone(&state);
-            let update = update.clone();
-            let status = status.clone();
-            let path = path.clone();
-            confirmation.connect_response(move |dialog, response| {
-                response_button.set_sensitive(true);
+            let dialog = gtk::Dialog::builder().title("Confirmer la suppression").transient_for(&window).modal(true).destroy_with_parent(true).default_width(520).build();
+            let prompt = gtk::Label::new(Some(&format!("Supprimer le fil synthétique enregistré dans ce fichier ?\n{}\nSeul ce fichier de démonstration sera supprimé.", path.display())));
+            prompt.set_wrap(true); prompt.set_xalign(0.0); dialog.content_area().append(&prompt);
+            dialog.add_button("Annuler", gtk::ResponseType::Cancel); dialog.add_button("Supprimer", gtk::ResponseType::Accept); dialog.set_default_response(gtk::ResponseType::Cancel);
+            let button_close = button.clone(); dialog.connect_close_request(move |_| { button_close.set_sensitive(true); gtk::glib::Propagation::Proceed });
+            let button_response = button.clone(); let state = state.clone(); let refresh = refresh.clone(); let status = status.clone(); let path = path.clone(); let policy_path = policy_path.clone();
+            dialog.connect_response(move |dialog, response| {
+                button_response.set_sensitive(true);
                 if response == gtk::ResponseType::Accept {
-                    match thread::discard(&path) {
-                        Ok(()) => match thread::open(&path) {
-                            Ok(fresh) => {
-                                *state.borrow_mut() = fresh;
-                                update();
-                            }
-                            Err(error) => status.set_text(&error_text(error)),
+                    match Policy::load(&policy_path) {
+                        Ok(policy) if allowed(&policy) => match thread::discard(&path) {
+                            Ok(()) => match thread::open(&path) { Ok(thread) => { *state.borrow_mut() = Some(thread); refresh(); }, Err(error) => { *state.borrow_mut() = None; refresh(); status.set_text(&error_text(error)); } },
+                            Err(error) => { refresh(); status.set_text(&error_text(error)); }
                         },
-                        Err(error) => status.set_text(&error_text(error)),
+                        Ok(_) => { *state.borrow_mut() = None; refresh(); status.set_text("Persona non admise ou bloquée : réinitialisation refusée."); }
+                        Err(error) => { *state.borrow_mut() = None; refresh(); status.set_text(&policy_error(error)); }
                     }
                 }
                 dialog.close();
             });
-            confirmation.present();
+            dialog.present();
         });
     }
-    {
+    stop.connect_clicked({
         let window = window.clone();
-        stop.connect_clicked(move |_| window.close());
-    }
+        move |_| window.close()
+    });
     window.present();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     #[ignore = "requires a desktop display"]
-    fn reply_button_handler_persists_choice_for_reopening() {
+    fn reply_button_handler_requires_fresh_policy_before_persisting_choice() {
         gtk::init().expect("GTK must initialize for this display-dependent test");
         let directory = tempfile::tempdir().expect("temporary directory");
-        let path = directory.path().join(STORE_NAME);
-        let initial = thread::open(&path).expect("open fixture");
-        let state = Rc::new(RefCell::new(initial));
+        let policy_path = directory.path().join(POLICY_NAME);
+        let thread_path = directory.path().join(STORE_NAME);
+        let mut policy = Policy::load(&policy_path).expect("missing policy denies by default");
         let button = gtk::Button::with_label("Je suis d’accord");
         let status = gtk::Label::new(None);
-        connect_reply_button(
-            &button,
-            SuppliedReply::Agree,
-            path.clone(),
-            Rc::clone(&state),
-            status,
-            Rc::new(|| {}),
+        let state = Rc::new(RefCell::new(None));
+        button.connect_clicked({
+            let policy_path = policy_path.clone();
+            let thread_path = thread_path.clone();
+            let status = status.clone();
+            let state = state.clone();
+            move |_| match permitted_reply(&policy_path, &thread_path, SuppliedReply::Agree) {
+                Ok(thread) => *state.borrow_mut() = Some(thread),
+                Err(error) => status.set_text(&error),
+            }
+        });
+        button.emit_clicked();
+        assert!(!thread_path.exists());
+        policy.set(
+            PERSONA_ID,
+            PersonaPolicy {
+                nickname: NICKNAME.into(),
+                admitted: true,
+                may_post: true,
+                may_interrupt: false,
+                block: PersonaBlock::None,
+            },
         );
+        policy.save().expect("admit synthetic persona");
         button.emit_clicked();
         assert_eq!(
-            state.borrow().reply_text(),
+            state.borrow().as_ref().and_then(Thread::reply_text),
             Some("That sounds worth paying attention to.")
         );
-        let reopened = thread::open(&path).expect("reopen fixture");
-        assert_eq!(reopened, *state.borrow());
+        assert_eq!(
+            thread::open(&thread_path).expect("persisted reply").reply,
+            Some(SuppliedReply::Agree)
+        );
+    }
+
+    #[test]
+    fn synthetic_policy_requires_explicit_admission_and_keeps_permissions_separate() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join(POLICY_NAME);
+        let mut policy = Policy::load(&path).expect("missing policy denies by default");
+        assert!(!allowed(&policy));
+        policy.set(
+            PERSONA_ID,
+            PersonaPolicy {
+                nickname: NICKNAME.into(),
+                admitted: true,
+                may_post: true,
+                may_interrupt: false,
+                block: PersonaBlock::None,
+            },
+        );
+        policy.save().expect("persist admission");
+        let policy = Policy::load(&path).expect("reload policy");
+        assert!(allowed(&policy));
+        assert!(!policy.allows_interruption(
+            PERSONA_ID,
+            SystemTime::now(),
+            &ContactBlocks::default()
+        ));
     }
 
     #[test]
@@ -283,5 +536,14 @@ mod tests {
         );
         assert!(message.contains("/tmp/community-demo-thread.json"));
         assert!(message.contains("Vérifiez les droits d’écriture"));
+    }
+
+    #[test]
+    fn malformed_policy_is_not_replaced() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join(POLICY_NAME);
+        fs::write(&path, b"invalid").expect("write malformed policy");
+        assert!(Policy::load(&path).is_err());
+        assert_eq!(fs::read(path).expect("policy stays intact"), b"invalid");
     }
 }
