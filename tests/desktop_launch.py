@@ -21,6 +21,8 @@ from gi.repository import Atspi, GLib  # noqa: E402
 
 
 def descendants(node):
+    if node is None:
+        return
     yield node
     for index in range(node.get_child_count()):
         yield from descendants(node.get_child_at_index(index))
