@@ -2,7 +2,7 @@
 
 ## Getting Started
 
-From the repository root on Linux, run `make run`. It opens the sibling `my-research-repo/brainstorming` directory if present; otherwise, choose a folder in the app. Use `make run NOTES="/path/to/notes"` to open a different folder, or `make run NOTES=` to start without opening one. Without Make, use `cargo run --locked -- /path/to/notes`.
+From the repository root on Linux, run `make run`. It opens the sibling `my-research-repo/brainstorming` directory if present; otherwise, choose a folder in the app. Use `make run NOTES="/path/to/notes"` to open a different folder, or `make run NOTES=` to start without opening one. Without Make, use `cargo run --locked -- /path/to/notes`. To open the separate synthetic Community screen, first create a disposable directory yourself, then run `cargo run --locked -- --community-demo /path/to/existing-temporary-directory`. The command requires exactly one existing directory and never creates it. The screen uses a fixed synthetic persona and scripted opening with three supplied replies; it has no free-text entry and does not contact a provider. Its `community-demo-thread.json` state is stored only in that explicitly selected directory. **Discard and restart** removes only this demo thread, then resets the screen if the operation succeeds. Stop or close the window to end the demo; relaunch with the same directory to reopen its state. This is a temporary fixture, not a claim about archive, provider, notifications, or admission behavior.
 
 Search for a phrase in a Markdown note, add a theme manually, then restart and search for the theme. Use synthetic notes for the first walkthrough.
 
