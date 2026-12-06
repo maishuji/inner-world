@@ -26,6 +26,10 @@ from gi.repository import Atspi, GLib  # noqa: E402
 OPENING = "Ouverture : I have been thinking about how small daily rituals shape a place."
 REPLY = "Réponse choisie : I see it differently."
 STORE_NAME = "community-demo-thread.json"
+POLICY_NAME = "community-demo-permissions.json"
+ADMIT = "Admettre la persona simulée"
+BLOCK = "Bloquer la persona"
+UNBLOCK = "Débloquer la persona"
 WAIT_SECONDS = 10
 
 
@@ -74,6 +78,7 @@ class CommunityDemo(unittest.TestCase):
             for directory in (data_home, config_home, cache_home):
                 directory.mkdir()
             store = demo / STORE_NAME
+            policy_path = demo / POLICY_NAME
             self.assertEqual(list(demo.iterdir()), [])
 
             env = dict(os.environ)
@@ -88,8 +93,10 @@ class CommunityDemo(unittest.TestCase):
             env.pop("CARNET_ECHO_LIVE_GUI", None)
             env.pop("CARNET_ECHO_NOTE", None)
             env.pop("CARNET_ECHO_THEME", None)
+            for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CODEX_API_KEY", "GEMINI_API_KEY"):
+                env.pop(name, None)
 
-            for run in range(2):
+            for run in range(3):
                 diagnostics = tempfile.TemporaryFile(mode="w+")
                 process = subprocess.Popen(
                     [str(binary), "--community-demo", str(demo)],
@@ -118,11 +125,36 @@ class CommunityDemo(unittest.TestCase):
                         process,
                         diagnostics,
                     )
+                    if run == 0:
+                        wait_for(lambda: find("label", "Persona non admise."), process, diagnostics)
+                        admit = wait_for(lambda: find("push button", ADMIT), process, diagnostics)
+                        self.assertFalse(store.exists(), "unadmitted startup must not create a thread")
+                        self.assertFalse(find("label", OPENING))
+                        self.assertFalse(find("push button", "Je suis d’accord"))
+                        self.assertFalse(find("push button", "Je ne suis pas d’accord"))
+                        self.assertFalse(find("push button", "Peux-tu préciser ?"))
+                        self.assertFalse(find("push button", "Supprimer le fil de démonstration et recommencer"))
+                        self.assertTrue(admit.get_action_iface().do_action(0))
+                    else:
+                        wait_for(lambda: find("label", "Persona bloquée."), process, diagnostics)
+                        self.assertFalse(find("label", OPENING))
+                        self.assertFalse(find("push button", "Je suis d’accord"))
+                        self.assertFalse(find("push button", "Je ne suis pas d’accord"))
+                        self.assertFalse(find("push button", "Peux-tu préciser ?"))
+                        self.assertFalse(find("push button", "Supprimer le fil de démonstration et recommencer"))
+                        if run == 1:
+                            self.assertFalse(find("push button", ADMIT))
+                            persisted_policy = json.loads(policy_path.read_text(encoding="utf-8"))
+                            self.assertEqual(persisted_policy["personas"]["persona:synthetic-01"]["block"], "indefinitely")
+                            self.assertTrue(store.is_file(), "blocked startup must preserve the thread")
+                            continue
+                        unblock = wait_for(lambda: find("push button", UNBLOCK), process, diagnostics)
+                        self.assertTrue(unblock.get_action_iface().do_action(0))
                     wait_for(lambda: find("label", OPENING), process, diagnostics)
+                    policy_before_reset = policy_path.read_bytes()
+
                     wait_for(
-                        lambda: find(
-                            "label", "Persona simulée : persona:synthetic-01"
-                        ),
+                        lambda: find("label", "Persona simulée : persona:synthetic-01"),
                         process,
                         diagnostics,
                     )
@@ -162,7 +194,14 @@ class CommunityDemo(unittest.TestCase):
                         self.assertEqual(
                             persisted["reply_turn_id"], "turn:owner-reply-01"
                         )
-                        self.assertEqual(set(demo.iterdir()), {store})
+                        self.assertEqual(set(demo.iterdir()), {store, policy_path})
+                        policy = json.loads(policy_path.read_text(encoding="utf-8"))
+                        self.assertEqual(policy["personas"]["persona:synthetic-01"], {"nickname": "Rook", "admitted": True, "may_post": True, "may_interrupt": False, "block": "none"})
+                        blocked = wait_for(lambda: find("push button", BLOCK), process, diagnostics)
+                        self.assertTrue(blocked.get_action_iface().do_action(0))
+                        wait_for(lambda: find("label", "Persona bloquée."), process, diagnostics)
+                        saved_policy = json.loads(policy_path.read_text(encoding="utf-8"))
+                        self.assertEqual(saved_policy["personas"]["persona:synthetic-01"]["block"], "indefinitely")
                     else:
                         wait_for(lambda: find("label", REPLY), process, diagnostics)
                         for button in buttons.values():
@@ -196,7 +235,13 @@ class CommunityDemo(unittest.TestCase):
                         reset = json.loads(store.read_text(encoding="utf-8"))
                         self.assertIsNone(reset["reply"])
                         self.assertIsNone(reset["reply_turn_id"])
-                        self.assertEqual(set(demo.iterdir()), {store})
+                        self.assertEqual(set(demo.iterdir()), {store, policy_path})
+                        self.assertEqual(policy_path.read_bytes(), policy_before_reset)
+                        final_policy = json.loads(policy_path.read_text(encoding="utf-8"))
+                        persona = final_policy["personas"]["persona:synthetic-01"]
+                        self.assertEqual(persona["block"], "none")
+                        self.assertTrue(persona["admitted"] and persona["may_post"])
+                        self.assertFalse(persona["may_interrupt"])
                         self.assertFalse((data_home / "carnet-echo").exists())
                 except Exception:
                     diagnostics.seek(0)
@@ -206,7 +251,7 @@ class CommunityDemo(unittest.TestCase):
                     self._stop_process(process)
                     diagnostics.close()
 
-            self.assertEqual(set(demo.iterdir()), {store})
+            self.assertEqual(set(demo.iterdir()), {store, policy_path})
             self.assertFalse((data_home / "carnet-echo").exists())
 
     @staticmethod

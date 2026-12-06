@@ -24,6 +24,7 @@ from gi.repository import Atspi, GLib  # noqa: E402
 
 
 STORE_NAME = "community-demo-thread.json"
+POLICY_NAME = "community-demo-permissions.json"
 ERROR_TITLE = "Carnet Echo — erreur de démonstration"
 ERROR_RECOVERY = "Préservez-le ou choisissez un autre dossier temporaire."
 WAIT_SECONDS = 10
@@ -70,6 +71,8 @@ class CommunityFailures(unittest.TestCase):
             demo = root / "demo"
             demo.mkdir()
             store = demo / STORE_NAME
+            policy = demo / POLICY_NAME
+            policy.write_text('{"version":1,"personas":{"persona:synthetic-01":{"nickname":"Rook","admitted":true,"may_post":true,"may_interrupt":false,"block":"none"}}}', encoding="utf-8")
             original = b"not valid JSON\x00\xff\n"
             store.write_bytes(original)
 
@@ -115,13 +118,75 @@ class CommunityFailures(unittest.TestCase):
                     diagnostics,
                 )
                 self.assertEqual(store.read_bytes(), original)
-                self.assertEqual(set(demo.iterdir()), {store})
+                self.assertEqual(set(demo.iterdir()), {store, policy})
 
                 close = wait_for(lambda: find("push button", "Fermer"), process, diagnostics)
                 self.assertTrue(close.get_action_iface().do_action(0))
                 self.assertEqual(process.wait(timeout=WAIT_SECONDS), 0)
                 self.assertEqual(store.read_bytes(), original)
-                self.assertEqual(set(demo.iterdir()), {store})
+                self.assertEqual(set(demo.iterdir()), {store, policy})
+            except Exception:
+                diagnostics.seek(0)
+                print("Application diagnostics:", diagnostics.read())
+                raise
+            finally:
+                self._stop_process(process)
+                diagnostics.close()
+
+    def test_malformed_policy_shows_error_without_modifying_policy_or_thread(self):
+        with tempfile.TemporaryDirectory(prefix="carnet-community-policy-failure-") as temporary:
+            root = Path(temporary).resolve()
+            demo = root / "demo"
+            demo.mkdir()
+            store = demo / STORE_NAME
+            policy = demo / POLICY_NAME
+            thread_bytes = b"existing synthetic thread bytes\x00\xff\n"
+            policy_bytes = b'{"version":1,"personas":{}} trailing\n'
+            store.write_bytes(thread_bytes)
+            policy.write_bytes(policy_bytes)
+
+            env = self._isolated_environment(root)
+            env["GTK_A11Y"] = "atspi"
+            diagnostics = tempfile.TemporaryFile(mode="w+")
+            process = subprocess.Popen(
+                [str(self.binary), "--community-demo", str(demo)],
+                env=env,
+                stdout=diagnostics,
+                stderr=diagnostics,
+            )
+            try:
+                app = wait_for(lambda: self._application_for_pid(process.pid), process, diagnostics)
+
+                def find(role, name=None):
+                    return next(
+                        (node for node in descendants(app)
+                         if node.get_role_name() == role
+                         and (name is None or node.get_name() == name)),
+                        None,
+                    )
+
+                wait_for(lambda: find("frame", ERROR_TITLE), process, diagnostics)
+                path_message = f"l’emplacement exact {policy}"
+                wait_for(
+                    lambda: next(
+                        (node for node in descendants(app)
+                         if node.get_role_name() == "label"
+                         and path_message in node.get_name()
+                         and ERROR_RECOVERY in node.get_name()),
+                        None,
+                    ),
+                    process,
+                    diagnostics,
+                )
+                self.assertFalse(find("label", "Ouverture : I have been thinking about how small daily rituals shape a place."))
+                self.assertEqual(policy.read_bytes(), policy_bytes)
+                self.assertEqual(store.read_bytes(), thread_bytes)
+                self.assertEqual(set(demo.iterdir()), {store, policy})
+                close = wait_for(lambda: find("push button", "Fermer"), process, diagnostics)
+                self.assertTrue(close.get_action_iface().do_action(0))
+                self.assertEqual(process.wait(timeout=WAIT_SECONDS), 0)
+                self.assertEqual(policy.read_bytes(), policy_bytes)
+                self.assertEqual(store.read_bytes(), thread_bytes)
             except Exception:
                 diagnostics.seek(0)
                 print("Application diagnostics:", diagnostics.read())
@@ -178,7 +243,10 @@ class CommunityFailures(unittest.TestCase):
             XDG_CONFIG_HOME=str(config_home),
             XDG_CACHE_HOME=str(cache_home),
         )
-        for name in ("CARNET_ECHO_LIVE_GUI", "CARNET_ECHO_NOTE", "CARNET_ECHO_THEME"):
+        for name in (
+            "CARNET_ECHO_LIVE_GUI", "CARNET_ECHO_NOTE", "CARNET_ECHO_THEME",
+            "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CODEX_API_KEY", "GEMINI_API_KEY",
+        ):
             env.pop(name, None)
         return env
 
