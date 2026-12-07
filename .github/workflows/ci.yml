@@ -36,7 +36,10 @@ jobs:
       - name: Install native test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y build-essential bubblewrap
+          sudo apt-get install --no-install-recommends -y \
+            build-essential ca-certificates curl libcap-dev meson ninja-build pkg-config
+      - name: Install pinned Bubblewrap for hosted CI
+        run: .github/scripts/install_bubblewrap.sh
       - name: Test core without desktop features
         run: cargo test --locked --no-default-features
 
@@ -56,8 +59,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
-            build-essential bubblewrap ca-certificates dbus-x11 fonts-dejavu-core \
-            libgtk-4-dev pkg-config xauth xvfb
+            build-essential ca-certificates curl dbus-x11 fonts-dejavu-core \
+            libcap-dev libgtk-4-dev meson ninja-build pkg-config xauth xvfb
+      - name: Install pinned Bubblewrap for hosted CI
+        run: .github/scripts/install_bubblewrap.sh
       - name: Check formatting
         run: cargo fmt --check
       - name: Check desktop targets
