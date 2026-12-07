@@ -5,6 +5,8 @@ on:
   push:
     branches:
       - main
+      # Validate feature workflows before they reach the default branch.
+      - 'feat/**'
 
 permissions:
   contents: read
