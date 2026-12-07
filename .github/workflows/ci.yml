@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Core tests (Rust ${{ matrix.rust }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        rust:
+          - 1.89.0
+          - 1.90.0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ matrix.rust }}
+      - name: Install native test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential bubblewrap
+      - name: Test core without desktop features
+        run: cargo test --locked --no-default-features
+
+  desktop:
+    name: Desktop checks and isolated GTK tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.90.0
+          components: rustfmt, clippy
+      - name: Install GTK and virtual-display dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            build-essential bubblewrap ca-certificates dbus-x11 fonts-dejavu-core \
+            libgtk-4-dev pkg-config xauth xvfb
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Check desktop targets
+        run: cargo check --locked --all-targets
+      - name: Lint desktop targets
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test desktop targets
+        env:
+          CARNET_ECHO_LIVE_GUI: ""
+        run: cargo test --locked
+      - name: Test GUI runner
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+      - name: Run each ignored GTK binary test in isolation
+        env:
+          CARNET_ECHO_LIVE_GUI: ""
+        run: python3 .github/scripts/run_gui_tests.py
