@@ -1,18 +1,17 @@
 //! Bounded synthetic contacts: taking a record does not display or deliver it.
 
 use super::{
-    permissions::Policy,
+    permissions::{deserialize_object, Policy},
     storage::{self, DirectoryLock},
     Contact, ContactBlocks,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{io, path::Path, time::SystemTime};
 
 pub(crate) const MAX_PENDING: usize = 128;
 
 /// An owned set of participants, with no caller-supplied message content.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum SyntheticContact {
     /// A synthetic direct contact.
     Direct { sender: String },
@@ -30,8 +29,7 @@ pub enum ContactRight {
 }
 
 /// A synthetic ledger record. Returned records cannot be requeued with their old ID.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct TakenSyntheticContact {
     /// Monotonically allocated recipient-local ID.
     pub id: u64,
@@ -39,6 +37,66 @@ pub struct TakenSyntheticContact {
     pub contact: SyntheticContact,
     /// Required action permission.
     pub right: ContactRight,
+}
+
+impl<'de> Deserialize<'de> for SyntheticContact {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Direct {
+            sender: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Relay {
+            sender: String,
+            via: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Introduction {
+            introducer: String,
+            subject: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        enum Record {
+            Direct(#[serde(deserialize_with = "deserialize_object")] Direct),
+            Relay(#[serde(deserialize_with = "deserialize_object")] Relay),
+            Introduction(#[serde(deserialize_with = "deserialize_object")] Introduction),
+        }
+        Ok(match Record::deserialize(deserializer)? {
+            Record::Direct(record) => Self::Direct {
+                sender: record.sender,
+            },
+            Record::Relay(record) => Self::Relay {
+                sender: record.sender,
+                via: record.via,
+            },
+            Record::Introduction(record) => Self::Introduction {
+                introducer: record.introducer,
+                subject: record.subject,
+            },
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for TakenSyntheticContact {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Record {
+            id: u64,
+            contact: SyntheticContact,
+            right: ContactRight,
+        }
+        let record: Record = deserialize_object(deserializer)?;
+        Ok(Self {
+            id: record.id,
+            contact: record.contact,
+            right: record.right,
+        })
+    }
 }
 
 impl SyntheticContact {
@@ -618,5 +676,88 @@ mod tests {
                 .collect::<Vec<_>>(),
             ids
         );
+    }
+    #[test]
+    fn positional_arrays_are_rejected_by_load_enqueue_and_drain_without_rewriting() {
+        let (_dir, path) = store();
+        let personas = serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap())
+            .unwrap()["personas"]
+            .to_string();
+        let contacts = [
+            r#"{"Direct":["a"]}"#,
+            r#"{"Relay":["a","b"]}"#,
+            r#"{"Introduction":["a","b"]}"#,
+        ];
+        let mut cases = vec![
+            format!(
+                r#"[2,{personas},1,[{{"id":0,"contact":{{"Direct":{{"sender":"a"}}}},"right":"Post"}}]]"#
+            ),
+            format!(
+                r#"{{"version":2,"personas":{personas},"next_contact_id":1,"pending":[[0,{{"Direct":{{"sender":"a"}}}},"Post"]]}}"#
+            ),
+        ];
+        for contact in contacts {
+            cases.push(format!(r#"{{"version":2,"personas":{personas},"next_contact_id":1,"pending":[{{"id":0,"contact":{contact},"right":"Post"}}]}}"#));
+        }
+        // Exercise every operation even when another one wrongly accepts or rewrites a fixture.
+        let mut failures = Vec::new();
+        for (case, bytes) in cases.iter().enumerate() {
+            for operation in ["load", "enqueue", "drain"] {
+                fs::write(&path, bytes).unwrap();
+                let result = match operation {
+                    "load" => Policy::load(&path).map(|_| ()),
+                    "enqueue" => {
+                        enqueue(&path, direct("a"), ContactRight::Post, UNIX_EPOCH).map(|_| ())
+                    }
+                    "drain" => drain(&path, UNIX_EPOCH).map(|_| ()),
+                    _ => unreachable!(),
+                };
+                if !matches!(result, Err(ref error) if error.kind() == io::ErrorKind::InvalidData) {
+                    failures.push(format!("case {case}: {operation} returned {result:?}"));
+                }
+                if fs::read(&path).unwrap() != bytes.as_bytes() {
+                    failures.push(format!("case {case}: {operation} changed bytes"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+    #[test]
+    fn object_only_decoding_preserves_duplicate_and_unknown_field_rejection() {
+        let (_dir, path) = store();
+        let personas = serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap())
+            .unwrap()["personas"]
+            .to_string();
+        let contacts = [
+            r#"{"Direct":{"sender":"a","sender":"b"}}"#,
+            r#"{"Relay":{"sender":"a","sender":"b","via":"b"}}"#,
+            r#"{"Relay":{"sender":"a","via":"b","via":"a"}}"#,
+            r#"{"Introduction":{"introducer":"a","introducer":"b","subject":"b"}}"#,
+            r#"{"Introduction":{"introducer":"a","subject":"b","subject":"a"}}"#,
+            r#"{"Direct":{"sender":"a","unknown":true}}"#,
+            r#"{"Relay":{"sender":"a","via":"b","unknown":true}}"#,
+            r#"{"Introduction":{"introducer":"a","subject":"b","unknown":true}}"#,
+        ];
+        for contact in contacts {
+            let bytes = format!(
+                r#"{{"version":2,"personas":{personas},"next_contact_id":1,"pending":[{{"id":0,"contact":{contact},"right":"Post"}}]}}"#
+            );
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(
+                Policy::load(&path).err().unwrap().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(
+                enqueue(&path, direct("a"), ContactRight::Post, UNIX_EPOCH)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(
+                drain(&path, UNIX_EPOCH).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes.as_bytes());
+        }
     }
 }
