@@ -5,6 +5,7 @@ use std::time::SystemTime;
 
 pub mod actions;
 pub mod permissions;
+pub mod queue;
 mod storage;
 pub mod thread;
 
