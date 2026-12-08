@@ -5,10 +5,11 @@
 //! serialize per parent directory, so unrelated stores in the same directory
 //! can briefly contend; this keeps the lock inode stable across atomic replaces.
 
+use super::storage::DirectoryLock;
 use std::fs;
 use std::path::Path;
 
-const PERSONA_ID: &str = "persona:synthetic-01";
+pub(crate) const PERSONA_ID: &str = "persona:synthetic-01";
 const THREAD_ID: &str = "thread:synthetic-01";
 const OPENING_TURN_ID: &str = "turn:synthetic-opening-01";
 const REPLY_TURN_ID: &str = "turn:owner-reply-01";
@@ -165,33 +166,23 @@ fn encode(thread: &Thread) -> Result<Vec<u8>, ThreadError> {
     .map_err(|_| ThreadError::InvalidStore)
 }
 
-struct DirectoryLock(fs::File);
-
-impl Drop for DirectoryLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
 fn lock_directory(path: &Path) -> Result<DirectoryLock, ThreadError> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let directory = fs::File::open(parent)?;
-    match directory.try_lock() {
-        Ok(()) => Ok(DirectoryLock(directory)),
-        Err(std::fs::TryLockError::WouldBlock) => Err(ThreadError::ConcurrentChange),
-        Err(std::fs::TryLockError::Error(error)) => Err(ThreadError::Io(error)),
-    }
+    DirectoryLock::acquire(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            ThreadError::ConcurrentChange
+        } else {
+            ThreadError::Io(error)
+        }
+    })
 }
 
 fn write_snapshot(
     path: &Path,
     old: Option<&[u8]>,
     thread: &Thread,
-    _directory_lock: &DirectoryLock,
+    directory_lock: &DirectoryLock,
 ) -> Result<(), ThreadError> {
+    directory_lock.check(path)?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -217,11 +208,19 @@ fn write_snapshot(
 /// Open or initialize the same scripted thread without creating duplicates.
 pub fn open(path: &Path) -> Result<Thread, ThreadError> {
     let directory_lock = lock_directory(path)?;
+    open_locked(path, &directory_lock)
+}
+
+pub(crate) fn open_locked(
+    path: &Path,
+    directory_lock: &DirectoryLock,
+) -> Result<Thread, ThreadError> {
+    directory_lock.check(path)?;
     match fs::read(path) {
         Ok(bytes) => decode(&bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let thread = fixture();
-            write_snapshot(path, None, &thread, &directory_lock)?;
+            write_snapshot(path, None, &thread, directory_lock)?;
             Ok(thread)
         }
         Err(error) => Err(ThreadError::Io(error)),
@@ -235,13 +234,38 @@ pub fn open(path: &Path) -> Result<Thread, ThreadError> {
 /// sequential call returns the already stored first choice.
 pub fn reply(path: &Path, selection: SuppliedReply) -> Result<Thread, ThreadError> {
     let directory_lock = lock_directory(path)?;
+    reply_locked(path, selection, &directory_lock)
+}
+
+pub(crate) fn reply_locked(
+    path: &Path,
+    selection: SuppliedReply,
+    directory_lock: &DirectoryLock,
+) -> Result<Thread, ThreadError> {
+    directory_lock.check(path)?;
     let bytes = fs::read(path)?;
     let mut thread = decode(&bytes)?;
     if thread.reply.is_none() {
         thread.reply = Some(selection);
         thread.reply_turn_id = Some(REPLY_TURN_ID.to_owned());
-        write_snapshot(path, Some(&bytes), &thread, &directory_lock)?;
+        write_snapshot(path, Some(&bytes), &thread, directory_lock)?;
     }
+    Ok(thread)
+}
+
+// Reset is a validated replacement, never a delete/recreate window.
+pub(crate) fn reset_locked(path: &Path, guard: &DirectoryLock) -> Result<Thread, ThreadError> {
+    guard.check(path)?;
+    let old = match fs::read(path) {
+        Ok(bytes) => {
+            decode(&bytes)?;
+            Some(bytes)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let thread = fixture();
+    write_snapshot(path, old.as_deref(), &thread, guard)?;
     Ok(thread)
 }
 
@@ -346,7 +370,7 @@ mod tests {
             lock_directory(&path),
             Err(ThreadError::ConcurrentChange)
         ));
-        let inherited_handle = first.0.try_clone().expect("clone locked file handle");
+        let inherited_handle = first.duplicate_handle().expect("clone locked file handle");
         drop(first);
         let second = lock_directory(&path).expect("lock released before clone closes");
         drop(second);
