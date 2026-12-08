@@ -16,7 +16,7 @@ use std::{
     time::SystemTime,
 };
 
-const VERSION: u64 = 1;
+const VERSION: u64 = 2;
 
 /// A persisted temporary or indefinite block for one persona.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,10 +50,12 @@ pub struct Policy {
     path: PathBuf,
     snapshot: Option<Vec<u8>>,
     personas: BTreeMap<String, PersonaPolicy>,
+    pub(crate) next_contact_id: u64,
+    pub(crate) pending: Vec<super::queue::TakenSyntheticContact>,
 }
 
 impl Policy {
-    /// Load a strict version-1 policy; a missing file is an empty, deny-by-default policy.
+    /// Load a strict version-1 or version-2 policy; a missing file is an empty, deny-by-default policy.
     pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
         storage::create_policy_parent(path)?;
@@ -64,21 +66,32 @@ impl Policy {
     pub(crate) fn load_locked(path: &Path, guard: &DirectoryLock) -> io::Result<Self> {
         guard.check(path)?;
         let path = path.to_owned();
-        let (snapshot, personas) = match fs::read(&path) {
+        let (snapshot, (personas, next_contact_id, pending)) = match fs::read(&path) {
             Ok(bytes) => (Some(bytes.clone()), decode(&bytes)?),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (None, BTreeMap::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                (None, (BTreeMap::new(), 0, Vec::new()))
+            }
             Err(error) => return Err(error),
         };
         Ok(Self {
             path,
             snapshot,
             personas,
+            next_contact_id,
+            pending,
         })
     }
 
     /// Replace one stable persona's settings without changing its identity.
+    /// Any non-`None` block immediately suppresses its pending contacts, even if expired.
+    /// Unblocking before saving does not restore them; suppression and settings save together.
     pub fn set(&mut self, persona_id: impl Into<String>, settings: PersonaPolicy) {
-        self.personas.insert(persona_id.into(), settings);
+        let persona_id = persona_id.into();
+        if settings.block != PersonaBlock::None {
+            self.pending
+                .retain(|item| !item.contact.involves(&persona_id));
+        }
+        self.personas.insert(persona_id, settings);
     }
 
     /// Return the settings associated with a stable persona ID.
@@ -88,29 +101,33 @@ impl Policy {
 
     /// Atomically persist changes only if the file still matches this loaded snapshot.
     pub fn save(&mut self) -> io::Result<()> {
-        let bytes = encode(&self.personas)?;
-        let (snapshot, _) = with_directory_lock(&self.path, || {
-            let current = match fs::read(&self.path) {
-                Ok(bytes) => Some(bytes),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error),
-            };
-            if current != self.snapshot {
-                return Err(io::Error::other("policy changed since it was loaded"));
-            }
-            let parent = self
-                .path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-            io::Write::write_all(&mut temporary, &bytes)?;
-            temporary.as_file().sync_all()?;
-            temporary.persist(&self.path).map_err(|error| error.error)?;
-            fs::File::open(parent)?.sync_all()?;
-            Ok((Some(bytes.clone()), ()))
-        })?;
-        self.snapshot = snapshot;
+        storage::create_policy_parent(&self.path)?;
+        let guard = DirectoryLock::acquire(&self.path)?;
+        self.save_locked(&guard)
+    }
+
+    pub(crate) fn save_locked(&mut self, guard: &DirectoryLock) -> io::Result<()> {
+        guard.check(&self.path)?;
+        let bytes = encode(&self.personas, self.next_contact_id, &self.pending)?;
+        let current = match fs::read(&self.path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        if current != self.snapshot {
+            return Err(io::Error::other("policy changed since it was loaded"));
+        }
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        io::Write::write_all(&mut temporary, &bytes)?;
+        temporary.as_file().sync_all()?;
+        temporary.persist(&self.path).map_err(|error| error.error)?;
+        fs::File::open(parent)?.sync_all()?;
+        self.snapshot = Some(bytes);
         Ok(())
     }
 
@@ -197,14 +214,11 @@ impl Policy {
     }
 }
 
-fn with_directory_lock<T>(path: &Path, operation: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-    storage::create_policy_parent(path)?;
-    let guard = DirectoryLock::acquire(path)?;
-    guard.check(path)?;
-    operation()
-}
-
-fn encode(personas: &BTreeMap<String, PersonaPolicy>) -> io::Result<Vec<u8>> {
+fn encode(
+    personas: &BTreeMap<String, PersonaPolicy>,
+    next_contact_id: u64,
+    pending: &[super::queue::TakenSyntheticContact],
+) -> io::Result<Vec<u8>> {
     let mut records = Map::new();
     for (id, p) in personas {
         let mut record = Map::new();
@@ -225,17 +239,40 @@ fn encode(personas: &BTreeMap<String, PersonaPolicy>) -> io::Result<Vec<u8>> {
         record.insert("block".into(), block);
         records.insert(id.clone(), Value::Object(record));
     }
-    serde_json::to_vec(&serde_json::json!({"version": VERSION, "personas": records}))
+    serde_json::to_vec(&serde_json::json!({"version": VERSION, "personas": records, "next_contact_id": next_contact_id, "pending": pending}))
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PolicyDocument {
+struct LegacyPolicyDocument {
     version: u64,
     #[serde(deserialize_with = "deserialize_personas")]
     personas: BTreeMap<String, PersonaRecord>,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueuePolicyDocument {
+    version: u64,
+    #[serde(deserialize_with = "deserialize_personas")]
+    personas: BTreeMap<String, PersonaRecord>,
+    next_contact_id: u64,
+    pending: Vec<super::queue::TakenSyntheticContact>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PolicyDocument {
+    Queue(QueuePolicyDocument),
+    Legacy(LegacyPolicyDocument),
+}
+
+type DecodedPolicy = (
+    BTreeMap<String, PersonaPolicy>,
+    u64,
+    Vec<super::queue::TakenSyntheticContact>,
+);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -285,15 +322,27 @@ fn deserialize_personas<'de, D: Deserializer<'de>>(
     deserializer.deserialize_map(PersonasVisitor)
 }
 
-fn decode(bytes: &[u8]) -> io::Result<BTreeMap<String, PersonaPolicy>> {
+fn decode(bytes: &[u8]) -> io::Result<DecodedPolicy> {
     let invalid = |message: &str| io::Error::new(io::ErrorKind::InvalidData, message);
     let document: PolicyDocument = serde_json::from_slice(bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    if document.version != VERSION {
-        return Err(invalid("unsupported policy version"));
-    }
-    document
-        .personas
+    let (personas, next_contact_id, pending) = match document {
+        PolicyDocument::Legacy(doc) if doc.version == 1 => (doc.personas, 0, Vec::new()),
+        PolicyDocument::Queue(doc) if doc.version == VERSION => {
+            if doc.pending.len() > super::queue::MAX_PENDING
+                || doc
+                    .pending
+                    .iter()
+                    .any(|item| item.id >= doc.next_contact_id)
+                || doc.pending.windows(2).any(|pair| pair[0].id >= pair[1].id)
+            {
+                return Err(invalid("invalid pending contact ledger"));
+            }
+            (doc.personas, doc.next_contact_id, doc.pending)
+        }
+        _ => return Err(invalid("unsupported policy version")),
+    };
+    let personas = personas
         .into_iter()
         .map(|(id, record)| {
             let block = match record.block {
@@ -326,7 +375,8 @@ fn decode(bytes: &[u8]) -> io::Result<BTreeMap<String, PersonaPolicy>> {
                 },
             ))
         })
-        .collect()
+        .collect::<io::Result<_>>()?;
+    Ok((personas, next_contact_id, pending))
 }
 
 #[cfg(test)]
