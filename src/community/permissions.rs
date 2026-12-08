@@ -264,7 +264,7 @@ struct QueuePolicyDocument {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum PolicyDocument {
-    Queue(QueuePolicyDocument),
+    Queue(#[serde(deserialize_with = "deserialize_object")] QueuePolicyDocument),
     Legacy(LegacyPolicyDocument),
 }
 
@@ -296,6 +296,28 @@ enum BlockRecord {
 struct DeadlineRecord {
     until_seconds: u64,
     until_nanos: u32,
+}
+
+// Delegate the original map directly to Serde so duplicate keys remain visible.
+// Derived structs alone also accept positional sequences, which are not our JSON schema.
+pub(crate) fn deserialize_object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
 }
 
 fn deserialize_personas<'de, D: Deserializer<'de>>(
