@@ -297,67 +297,214 @@ mod tests {
         );
     }
 
+    fn rejects_ambiguous_fixture(field: &str, duplicate: &str) {
+        let (_dir, policy, path) = setup();
+        open(&policy, &path, UNIX_EPOCH).unwrap();
+        let valid = String::from_utf8(fs::read(&path).unwrap()).unwrap();
+        let bytes = valid
+            .replacen(&format!("\"{field}\":"), duplicate, 1)
+            .into_bytes();
+        let mut failures = Vec::new();
+        for action in ["open", "reply", "reset"] {
+            fs::write(&path, &bytes).unwrap();
+            let result = match action {
+                "open" => open(&policy, &path, UNIX_EPOCH),
+                "reply" => reply(&policy, &path, SuppliedReply::Agree, UNIX_EPOCH),
+                "reset" => reset(&policy, &path, PersonaBlock::None, UNIX_EPOCH),
+                _ => unreachable!(),
+            };
+            let error = result.err().map(|error| error.kind());
+            let preserved = fs::read(&path).unwrap() == bytes;
+            if error != Some(io::ErrorKind::InvalidData) || !preserved {
+                failures.push(format!(
+                    "{action}: error={error:?}, bytes preserved={preserved}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("; "));
+    }
+
+    #[test]
+    fn duplicate_schema_is_invalid_for_all_actions_and_preserved() {
+        rejects_ambiguous_fixture("schema", "\"schema\":99,\"schema\":");
+    }
+
+    #[test]
+    fn duplicate_reply_is_invalid_for_all_actions_and_preserved() {
+        rejects_ambiguous_fixture("reply", "\"reply\":\"agree\",\"reply\":");
+    }
+
+    #[test]
+    fn duplicate_reply_turn_id_is_invalid_for_all_actions_and_preserved() {
+        rejects_ambiguous_fixture(
+            "reply_turn_id",
+            "\"reply_turn_id\":\"unexpected\",\"reply_turn_id\":",
+        );
+    }
+
+    #[test]
+    fn nullable_thread_fields_are_required_for_all_actions() {
+        for field in ["reply", "reply_turn_id"] {
+            let (_dir, policy, path) = setup();
+            open(&policy, &path, UNIX_EPOCH).unwrap();
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            value.as_object_mut().unwrap().remove(field);
+            let bytes = serde_json::to_vec(&value).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(
+                kind(open(&policy, &path, UNIX_EPOCH)),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(
+                kind(reply(&policy, &path, SuppliedReply::Agree, UNIX_EPOCH)),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(
+                kind(reset(&policy, &path, PersonaBlock::None, UNIX_EPOCH)),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn held_guard_blocks_all_actions_and_low_level_mutators_without_changes() {
+        let (_dir, policy, path) = setup();
+        open(&policy, &path, UNIX_EPOCH).unwrap();
+        let policy_bytes = fs::read(&policy).unwrap();
+        let thread_bytes = fs::read(&path).unwrap();
+        let _guard = DirectoryLock::acquire(&policy).unwrap();
+        assert_eq!(
+            kind(open(&policy, &path, UNIX_EPOCH)),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            kind(reply(&policy, &path, SuppliedReply::Agree, UNIX_EPOCH)),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            kind(reset(&policy, &path, PersonaBlock::None, UNIX_EPOCH)),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(matches!(
+            thread::reply(&path, SuppliedReply::Agree),
+            Err(ThreadError::ConcurrentChange)
+        ));
+        assert!(matches!(
+            thread::discard(&path),
+            Err(ThreadError::ConcurrentChange)
+        ));
+        assert_eq!(fs::read(&policy).unwrap(), policy_bytes);
+        assert_eq!(fs::read(&path).unwrap(), thread_bytes);
+    }
+
+    fn read_lines(
+        reader: impl io::Read + Send + 'static,
+    ) -> std::sync::mpsc::Receiver<io::Result<String>> {
+        use std::io::BufRead;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in io::BufReader::new(reader).lines() {
+                let failed = line.is_err();
+                if sender.send(line).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        receiver
+    }
+
+    fn remaining(deadline: std::time::Instant) -> Duration {
+        let duration = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !duration.is_zero(),
+            "child contention test exceeded its 10s deadline"
+        );
+        duration
+    }
+
+    struct ChildGuard(std::process::Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            // Reap even on assertion failure or timeout; closing pipes is insufficient.
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     #[test]
     fn cooperative_policy_child() {
-        use std::io::{BufRead, Write};
+        use std::io::Write;
         let Some(path) = std::env::var_os("CARNET_ATOMIC_POLICY_CHILD") else {
             return;
         };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let path = std::path::PathBuf::from(path);
         let mut policy = Policy::load(&path).unwrap();
         let mut settings = policy.get(thread::PERSONA_ID).unwrap().clone();
         settings.admitted = false;
         policy.set(thread::PERSONA_ID, settings);
+        let input = read_lines(io::stdin());
         println!("ATOMIC_READY");
         io::stdout().flush().unwrap();
-        let mut input = io::stdin().lock();
-        let mut line = String::new();
-        assert_ne!(input.read_line(&mut line).unwrap(), 0);
+        assert_eq!(
+            input.recv_timeout(remaining(deadline)).unwrap().unwrap(),
+            "attempt save"
+        );
         assert_eq!(kind(policy.save()), io::ErrorKind::WouldBlock);
         println!("ATOMIC_BLOCKED");
         io::stdout().flush().unwrap();
-        line.clear();
-        assert_ne!(input.read_line(&mut line).unwrap(), 0);
+        assert_eq!(
+            input.recv_timeout(remaining(deadline)).unwrap().unwrap(),
+            "retry save"
+        );
         policy.save().unwrap();
+        println!("ATOMIC_SAVED");
     }
 
     #[test]
     fn cooperative_process_cannot_revoke_during_action_but_can_after_release() {
         use std::{
-            io::{BufRead, Write},
+            io::Write,
             process::{Command, Stdio},
+            sync::mpsc::RecvTimeoutError,
         };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let (_dir, policy, path) = setup();
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "community::actions::tests::cooperative_policy_child",
-                "--nocapture",
-            ])
-            .env("CARNET_ATOMIC_POLICY_CHILD", &policy)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut input = child.stdin.take().unwrap();
-        let mut output = io::BufReader::new(child.stdout.take().unwrap());
-        // Test harness output surrounds the explicit child synchronization lines.
-        let wait_for = |output: &mut io::BufReader<std::process::ChildStdout>, marker: &str| loop {
-            let mut line = String::new();
-            assert_ne!(
-                output.read_line(&mut line).unwrap(),
-                0,
-                "child exited before {marker}"
-            );
-            if line.trim() == marker {
+        const CHILD_TEST: &str = "community::actions::tests::cooperative_policy_child";
+        let mut child = ChildGuard(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", CHILD_TEST, "--nocapture"])
+                .env("CARNET_ATOMIC_POLICY_CHILD", &policy)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut input = child.0.stdin.take().unwrap();
+        let output = read_lines(child.0.stdout.take().unwrap());
+        let mut transcript = String::new();
+        // Test harness output can share a line with a child marker.
+        let wait_for = |transcript: &mut String, marker: &str| loop {
+            let line = output
+                .recv_timeout(remaining(deadline))
+                .unwrap_or_else(|error| {
+                    panic!("waiting for {marker}: {error}; output: {transcript}")
+                })
+                .unwrap();
+            transcript.push_str(&line);
+            transcript.push('\n');
+            if line.ends_with(marker) {
                 break;
             }
         };
-        wait_for(&mut output, "ATOMIC_READY");
+        wait_for(&mut transcript, "ATOMIC_READY");
         admitted(&policy, &path, UNIX_EPOCH, |_, guard| {
             input.write_all(b"attempt save\n").unwrap();
             input.flush().unwrap();
-            wait_for(&mut output, "ATOMIC_BLOCKED");
+            wait_for(&mut transcript, "ATOMIC_BLOCKED");
             thread::open_locked(&path, guard).map_err(thread_error)?;
             Ok(())
         })
@@ -365,7 +512,31 @@ mod tests {
         input.write_all(b"retry save\n").unwrap();
         input.flush().unwrap();
         drop(input);
-        assert!(child.wait().unwrap().success());
+        wait_for(&mut transcript, "ATOMIC_SAVED");
+        loop {
+            match output.recv_timeout(remaining(deadline)) {
+                Ok(line) => {
+                    transcript.push_str(&line.unwrap());
+                    transcript.push('\n');
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(error) => {
+                    panic!("waiting for child output completion: {error}; output: {transcript}")
+                }
+            }
+        }
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break status;
+            }
+            std::thread::sleep(remaining(deadline).min(Duration::from_millis(10)));
+        };
+        assert!(status.success(), "{transcript}");
+        assert!(transcript.contains(CHILD_TEST), "{transcript}");
+        assert!(
+            transcript.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+            "{transcript}"
+        );
         let bytes = fs::read(&path).unwrap();
         assert_eq!(
             kind(reply(&policy, &path, SuppliedReply::Agree, UNIX_EPOCH)),
