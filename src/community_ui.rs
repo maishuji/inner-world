@@ -1,6 +1,7 @@
 use carnet_echo::community::{
+    actions,
     permissions::{PersonaBlock, PersonaPolicy, Policy},
-    thread::{self, SuppliedReply, Thread, ThreadError},
+    thread::{SuppliedReply, Thread},
     ContactBlocks,
 };
 use gtk::prelude::*;
@@ -11,11 +12,18 @@ const POLICY_NAME: &str = "community-demo-permissions.json";
 const PERSONA_ID: &str = "persona:synthetic-01";
 const NICKNAME: &str = "Rook";
 
-fn error_text(error: ThreadError) -> String {
-    match error {
-        ThreadError::Io(error) => format!("Impossible d’accéder au fil de démonstration : {error}. Vérifiez les droits d’écriture du dossier choisi."),
-        ThreadError::InvalidStore => "Le fichier du fil de démonstration est invalide. Préservez-le ou choisissez un autre dossier temporaire.".into(),
-        ThreadError::ConcurrentChange => "Le fil de démonstration est modifié par un autre processus. Fermez l’autre fenêtre puis réessayez.".into(),
+fn error_text(error: std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::PermissionDenied => {
+            "Persona non admise ou bloquée, blocage modifié ou accès refusé : action impossible. Vérifiez les droits d’écriture du dossier choisi et la politique.".into()
+        }
+        std::io::ErrorKind::WouldBlock => {
+            "Le fil ou la politique est utilisé par un autre processus coopératif. Fermez l’autre fenêtre puis réessayez.".into()
+        }
+        std::io::ErrorKind::InvalidData => {
+            "Le fichier du fil de démonstration est invalide. Préservez-le ou choisissez un autre dossier temporaire.".into()
+        }
+        _ => format!("Impossible d’accéder au fil de démonstration : {error}. Vérifiez les droits d’écriture du dossier choisi."),
     }
 }
 
@@ -27,17 +35,13 @@ fn allowed(policy: &Policy) -> bool {
     policy.allows_post(PERSONA_ID, SystemTime::now(), &ContactBlocks::default())
 }
 
-/// Fresh policy check only; separate policy/thread locks are not an atomic delivery gate.
+/// Uses the cooperative atomic action boundary; no queue or provider is involved.
 fn permitted_reply(
     policy_path: &Path,
     thread_path: &Path,
     selection: SuppliedReply,
 ) -> Result<Thread, String> {
-    let policy = Policy::load(policy_path).map_err(policy_error)?;
-    if !allowed(&policy) {
-        return Err("Persona non admise ou bloquée : réponse refusée.".into());
-    }
-    thread::reply(thread_path, selection).map_err(error_text)
+    actions::reply(policy_path, thread_path, selection, SystemTime::now()).map_err(error_text)
 }
 
 fn admit_persona(policy_path: &Path) -> std::io::Result<()> {
@@ -88,25 +92,19 @@ fn actively_blocked(block: PersonaBlock, at: SystemTime) -> bool {
     !blocks.allows(Contact::Direct { sender: PERSONA_ID }, at)
 }
 
-/// Policy and thread use separate locks: this is not an atomic transaction.
-/// A future provider delivery gate must coordinate policy checks with thread writes.
+/// Uses cooperative atomic actions; this synthetic UI has no queue or provider.
 fn permitted_reset(
     policy_path: &Path,
     thread_path: &Path,
     displayed: &PersonaPolicy,
 ) -> Result<Thread, String> {
-    let policy = Policy::load(policy_path).map_err(policy_error)?;
-    if !allowed(&policy)
-        || policy
-            .get(PERSONA_ID)
-            .is_none_or(|fresh| fresh.block != displayed.block)
-    {
-        return Err(
-            "Persona non admise, bloquée ou blocage modifié : réinitialisation refusée.".into(),
-        );
-    }
-    thread::discard(thread_path).map_err(error_text)?;
-    thread::open(thread_path).map_err(error_text)
+    actions::reset(policy_path, thread_path, displayed.block, SystemTime::now()).map_err(|error| {
+        format!(
+            "Impossible de réinitialiser le fil à l’emplacement exact {}. {}",
+            thread_path.display(),
+            error_text(error)
+        )
+    })
 }
 
 fn show_startup_error(app: &gtk::Application, message: &str) {
@@ -135,7 +133,7 @@ fn show_startup_error(app: &gtk::Application, message: &str) {
     window.present();
 }
 
-fn open_error_text(path: &Path, error: ThreadError) -> String {
+fn open_error_text(path: &Path, error: std::io::Error) -> String {
     format!(
         "Impossible d’ouvrir le fil de démonstration à l’emplacement exact {}. {}",
         path.display(),
@@ -254,7 +252,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
     let initial_settings = initial_policy.get(PERSONA_ID).cloned();
     let initial_allowed = allowed(&initial_policy);
     let initial_thread = if initial_allowed {
-        match thread::open(&path) {
+        match actions::open(&policy_path, &path, SystemTime::now()) {
             Ok(thread) => Some(thread),
             Err(error) => {
                 show_startup_error(app, &open_error_text(&path, error));
@@ -372,7 +370,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                     .is_some_and(|p| actively_blocked(p.block, SystemTime::now()));
                 *settings.borrow_mut() = current.clone();
                 if permitted {
-                    match thread::open(&path) {
+                    match actions::open(&policy_path, &path, SystemTime::now()) {
                         Ok(thread) => *state.borrow_mut() = Some(thread),
                         Err(error) => {
                             *state.borrow_mut() = None;
@@ -536,6 +534,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use carnet_echo::community::thread;
     use std::fs;
 
     fn seeded(path: &Path, block: PersonaBlock) -> PersonaPolicy {
@@ -551,6 +550,26 @@ mod tests {
         policy.set("unrelated", settings.clone());
         policy.save().unwrap();
         settings
+    }
+
+    #[test]
+    fn reset_rejects_corruption_without_deleting_the_exact_thread_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join(POLICY_NAME);
+        let thread_path = dir.path().join(STORE_NAME);
+        admit_persona(&policy_path).unwrap();
+        let displayed = Policy::load(&policy_path)
+            .unwrap()
+            .get(PERSONA_ID)
+            .unwrap()
+            .clone();
+        fs::write(&thread_path, b"corrupt thread payload").unwrap();
+
+        let error = permitted_reset(&policy_path, &thread_path, &displayed).unwrap_err();
+
+        assert!(error.contains(&thread_path.display().to_string()));
+        assert!(error.contains("Préservez-le"));
+        assert_eq!(fs::read(&thread_path).unwrap(), b"corrupt thread payload");
     }
 
     #[test]
@@ -758,7 +777,7 @@ mod tests {
         let path = Path::new("/tmp/community-demo-thread.json");
         let message = open_error_text(
             path,
-            ThreadError::Io(std::io::Error::other("permission denied")),
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
         );
         assert!(message.contains("/tmp/community-demo-thread.json"));
         assert!(message.contains("Vérifiez les droits d’écriture"));
