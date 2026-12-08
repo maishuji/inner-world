@@ -1,6 +1,9 @@
 //! Persisted, recipient-local admission and contact permissions.
 
-use crate::community::{Contact, ContactBlock, ContactBlocks};
+use crate::community::{
+    storage::{self, DirectoryLock},
+    Contact, ContactBlock, ContactBlocks,
+};
 use serde::{
     de::{MapAccess, Visitor},
     Deserialize, Deserializer,
@@ -52,12 +55,20 @@ pub struct Policy {
 impl Policy {
     /// Load a strict version-1 policy; a missing file is an empty, deny-by-default policy.
     pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
-        let path = path.as_ref().to_owned();
-        let (snapshot, personas) = with_directory_lock(&path, || match fs::read(&path) {
-            Ok(bytes) => Ok((Some(bytes.clone()), decode(&bytes)?)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((None, BTreeMap::new())),
-            Err(error) => Err(error),
-        })?;
+        let path = path.as_ref();
+        storage::create_policy_parent(path)?;
+        let guard = DirectoryLock::acquire(path)?;
+        Self::load_locked(path, &guard)
+    }
+
+    pub(crate) fn load_locked(path: &Path, guard: &DirectoryLock) -> io::Result<Self> {
+        guard.check(path)?;
+        let path = path.to_owned();
+        let (snapshot, personas) = match fs::read(&path) {
+            Ok(bytes) => (Some(bytes.clone()), decode(&bytes)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (None, BTreeMap::new()),
+            Err(error) => return Err(error),
+        };
         Ok(Self {
             path,
             snapshot,
@@ -187,23 +198,10 @@ impl Policy {
 }
 
 fn with_directory_lock<T>(path: &Path, operation: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-    let lock = fs::File::open(parent)?;
-    lock.try_lock().map_err(|error| match error {
-        std::fs::TryLockError::WouldBlock => io::Error::from(io::ErrorKind::WouldBlock),
-        std::fs::TryLockError::Error(error) => error,
-    })?;
-    let result = operation();
-    let unlock_result = lock.unlock();
-    match (result, unlock_result) {
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error),
-        (Ok(value), Ok(())) => Ok(value),
-    }
+    storage::create_policy_parent(path)?;
+    let guard = DirectoryLock::acquire(path)?;
+    guard.check(path)?;
+    operation()
 }
 
 fn encode(personas: &BTreeMap<String, PersonaPolicy>) -> io::Result<Vec<u8>> {
