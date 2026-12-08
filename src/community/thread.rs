@@ -105,45 +105,34 @@ fn parse_reply(value: &serde_json::Value) -> Result<Option<SuppliedReply>, Threa
     }
 }
 
+// Deserialize the fixed record directly so duplicate keys cannot collapse.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredThread {
+    schema: u64,
+    persona_id: String,
+    thread_id: String,
+    opening_turn_id: String,
+    opening_text: String,
+    // Value accepts explicit null but, unlike Option, does not default missing fields.
+    reply_turn_id: serde_json::Value,
+    reply: serde_json::Value,
+}
+
 fn decode(bytes: &[u8]) -> Result<Thread, ThreadError> {
-    let value: serde_json::Value =
+    let stored: StoredThread =
         serde_json::from_slice(bytes).map_err(|_| ThreadError::InvalidStore)?;
-    let object = value.as_object().ok_or(ThreadError::InvalidStore)?;
-    const FIELDS: [&str; 7] = [
-        "schema",
-        "persona_id",
-        "thread_id",
-        "opening_turn_id",
-        "opening_text",
-        "reply_turn_id",
-        "reply",
-    ];
-    if object.len() != FIELDS.len() || object.keys().any(|key| !FIELDS.contains(&key.as_str())) {
-        return Err(ThreadError::InvalidStore);
-    }
-    if value.get("schema").and_then(serde_json::Value::as_u64) != Some(1)
-        || value.get("persona_id").and_then(serde_json::Value::as_str) != Some(PERSONA_ID)
-        || value.get("thread_id").and_then(serde_json::Value::as_str) != Some(THREAD_ID)
-        || value
-            .get("opening_turn_id")
-            .and_then(serde_json::Value::as_str)
-            != Some(OPENING_TURN_ID)
-        || value
-            .get("opening_text")
-            .and_then(serde_json::Value::as_str)
-            != Some(OPENING_TEXT)
+    if stored.schema != 1
+        || stored.persona_id != PERSONA_ID
+        || stored.thread_id != THREAD_ID
+        || stored.opening_turn_id != OPENING_TURN_ID
+        || stored.opening_text != OPENING_TEXT
     {
         return Err(ThreadError::InvalidStore);
     }
-    let reply = parse_reply(value.get("reply").ok_or(ThreadError::InvalidStore)?)?;
-    let reply_turn_id = value
-        .get("reply_turn_id")
-        .and_then(serde_json::Value::as_str);
-    if (reply.is_some() && reply_turn_id != Some(REPLY_TURN_ID))
-        || (reply.is_none()
-            && !value
-                .get("reply_turn_id")
-                .is_some_and(serde_json::Value::is_null))
+    let reply = parse_reply(&stored.reply)?;
+    if (reply.is_some() && stored.reply_turn_id.as_str() != Some(REPLY_TURN_ID))
+        || (reply.is_none() && !stored.reply_turn_id.is_null())
     {
         return Err(ThreadError::InvalidStore);
     }
