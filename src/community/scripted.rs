@@ -10,13 +10,15 @@ use serde::{Deserialize, Serialize};
 use std::{fs, io, path::PathBuf, time::SystemTime};
 
 /// Explicit caller-owned targets in one existing directory; missing files are allowed.
+/// There is one conventional scenario sidecar per directory, shared by selected
+/// synthetic thread targets there; this is not a per-thread sidecar registry.
 #[derive(Clone, Debug)]
 pub struct ScenarioPaths {
     /// Existing or missing policy store.
     pub policy: PathBuf,
     /// Existing or missing fixed synthetic thread store.
     pub thread: PathBuf,
-    /// Dedicated schema-1 sidecar, distinct from both other targets.
+    /// Must be named `community-scripted.json`, distinct from both other targets.
     pub scenario: PathBuf,
 }
 /// Opaque exact-byte snapshot of the thread and scenario targets (policy is always evaluated fresh).
@@ -101,6 +103,12 @@ fn load(
     paths: &ScenarioPaths,
     guard: &DirectoryLock,
 ) -> io::Result<(Policy, ScenarioRevision, Record)> {
+    if paths.scenario.file_name() != Some(std::ffi::OsStr::new("community-scripted.json")) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected community-scripted.json sidecar",
+        ));
+    }
     guard.check_pair(&paths.policy, &paths.thread)?;
     guard.check_pair(&paths.policy, &paths.scenario)?;
     guard.check_pair(&paths.thread, &paths.scenario)?;

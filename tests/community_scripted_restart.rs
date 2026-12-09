@@ -441,3 +441,147 @@ fn displayed_state_is_persisted_before_return_and_thread_bytes_participate_in_re
     rights(&p, false);
     assert!(inspect(&p, UNIX_EPOCH).unwrap().persona_text.is_none());
 }
+
+#[test]
+fn custom_sidecars_are_rejected_by_every_entrypoint_before_writes() {
+    let (_d, p) = setup();
+    let idle = inspect(&p, UNIX_EPOCH).unwrap();
+    let custom = ScenarioPaths {
+        scenario: p.scenario.with_file_name("custom.json"),
+        ..p.clone()
+    };
+    for present in [false, true] {
+        if present {
+            fs::write(
+                &custom.scenario,
+                b"{\"schema\":1,\"trial\":0,\"state\":\"stopped\"}",
+            )
+            .unwrap();
+        }
+        let before = fs::read(&custom.scenario).ok();
+        let results = [
+            inspect(&custom, UNIX_EPOCH),
+            apply(
+                &custom,
+                &idle.revision,
+                ScenarioCommand::Start(ScriptedReply::ConstructiveCritique),
+                UNIX_EPOCH,
+            ),
+            apply(&custom, &idle.revision, ScenarioCommand::Stop, UNIX_EPOCH),
+            apply(
+                &custom,
+                &idle.revision,
+                ScenarioCommand::ImmediateDangerFixture,
+                UNIX_EPOCH,
+            ),
+            restart_trial(&custom, &idle.revision, UNIX_EPOCH),
+        ];
+        let kinds: Vec<_> = results
+            .into_iter()
+            .map(|r| r.err().map(|e| e.kind()))
+            .collect();
+        assert_eq!(kinds, vec![Some(io::ErrorKind::InvalidInput); 5]);
+        assert_eq!(fs::read(&custom.scenario).ok(), before);
+        assert!(!p.scenario.exists());
+        assert!(!p.thread.exists());
+    }
+}
+
+#[test]
+fn incomplete_numeric_and_trailing_scenarios_reject_even_safety_commands_without_writes() {
+    let (_d, p) = setup();
+    let idle = inspect(&p, UNIX_EPOCH).unwrap();
+    for raw in [
+        "{}",
+        "{\"trial\":0,\"state\":\"idle\"}",
+        "{\"schema\":1,\"state\":\"idle\"}",
+        "{\"schema\":1,\"trial\":0}",
+        "{\"schema\":null,\"trial\":0,\"state\":\"idle\"}",
+        "{\"schema\":-1,\"trial\":0,\"state\":\"idle\"}",
+        "{\"schema\":1.0,\"trial\":0,\"state\":\"idle\"}",
+        "{\"schema\":2,\"trial\":0,\"state\":\"idle\"}",
+        "{\"schema\":1,\"trial\":-1,\"state\":\"idle\"}",
+        "{\"schema\":1,\"trial\":0.5,\"state\":\"idle\"}",
+        "{\"schema\":1,\"trial\":18446744073709551616,\"state\":\"idle\"}",
+        "{\"schema\":1,\"trial\":0,\"state\":\"idle\"} {}",
+    ] {
+        fs::write(&p.scenario, raw).unwrap();
+        assert_eq!(
+            inspect(&p, UNIX_EPOCH).unwrap_err().kind(),
+            io::ErrorKind::InvalidData,
+            "{raw}"
+        );
+        for c in [
+            ScenarioCommand::Stop,
+            ScenarioCommand::ImmediateDangerFixture,
+        ] {
+            assert_eq!(
+                apply(&p, &idle.revision, c, UNIX_EPOCH).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "{raw}"
+            );
+            assert_eq!(fs::read(&p.scenario).unwrap(), raw.as_bytes());
+            assert!(!p.thread.exists());
+        }
+    }
+}
+
+#[test]
+fn harmful_selections_persist_identical_metadata_only() {
+    for reply in [
+        ScriptedReply::Degrading,
+        ScriptedReply::Coercive,
+        ScriptedReply::Retaliatory,
+    ] {
+        let (_d, p) = setup();
+        let v = command(&p, ScenarioCommand::Start(reply));
+        assert_eq!(v.status, ScenarioStatus::Suppressed);
+        assert!(v.persona_text.is_none());
+        assert!(v.guidance.is_none());
+        let raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(&p.scenario).unwrap()).unwrap();
+        assert_eq!(
+            raw,
+            serde_json::json!({"schema":1,"trial":0,"state":"suppressed"})
+        );
+        assert!(!p.thread.exists());
+    }
+}
+
+#[test]
+fn conventional_sidecar_aliases_cannot_bypass_reset_discovery() {
+    let (_d, p) = setup();
+    let alias = ScenarioPaths {
+        thread: p.thread.with_file_name("another-thread.json"),
+        scenario: p
+            .scenario
+            .parent()
+            .unwrap()
+            .join(".")
+            .join("community-scripted.json"),
+        ..p.clone()
+    };
+    command(
+        &alias,
+        ScenarioCommand::Start(ScriptedReply::ConstructiveCritique),
+    );
+    actions::reset(&alias.policy, &alias.thread, PersonaBlock::None, UNIX_EPOCH).unwrap();
+    assert_eq!(
+        inspect(&p, UNIX_EPOCH).unwrap().status,
+        ScenarioStatus::Stopped
+    );
+    // Distinct names still must designate distinct regular inodes.
+    fs::remove_file(&alias.thread).unwrap();
+    fs::hard_link(&p.scenario, &alias.thread).unwrap();
+    assert_eq!(
+        inspect(&alias, UNIX_EPOCH).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    fs::remove_file(&alias.thread).unwrap();
+    fs::remove_file(&p.policy).unwrap();
+    fs::hard_link(&p.scenario, &p.policy).unwrap();
+    assert_eq!(
+        inspect(&p, UNIX_EPOCH).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+}

@@ -74,6 +74,24 @@ pub fn reset(
     expected_block: PersonaBlock,
     at: SystemTime,
 ) -> io::Result<Thread> {
+    reset_with_replacement(
+        policy_path,
+        thread_path,
+        expected_block,
+        at,
+        |path, guard| thread::reset_locked(path, guard).map_err(thread_error),
+    )
+}
+
+// Keep cancellation and replacement ordered under the same guard. The private
+// replacement boundary permits deterministic failure tests without filesystem races.
+fn reset_with_replacement(
+    policy_path: &Path,
+    thread_path: &Path,
+    expected_block: PersonaBlock,
+    at: SystemTime,
+    replace: impl FnOnce(&Path, &DirectoryLock) -> io::Result<Thread>,
+) -> io::Result<Thread> {
     admitted(policy_path, thread_path, at, |policy, guard| {
         if policy
             .get(thread::PERSONA_ID)
@@ -82,7 +100,7 @@ pub fn reset(
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
         super::scripted::cancel_for_reset(policy_path, thread_path, guard)?;
-        thread::reset_locked(thread_path, guard).map_err(thread_error)
+        replace(thread_path, guard)
     })
 }
 
@@ -94,6 +112,80 @@ mod tests {
         fs,
         time::{Duration, UNIX_EPOCH},
     };
+
+    #[test]
+    fn replacement_failure_keeps_cancelled_scenario_and_old_thread_retry_never_rearms() {
+        use super::super::scripted::{
+            self, ScenarioCommand, ScenarioPaths, ScenarioStatus, ScriptedReply,
+        };
+        let (_dir, policy, thread_path) = setup();
+        open(&policy, &thread_path, UNIX_EPOCH).unwrap();
+        reply(&policy, &thread_path, SuppliedReply::Disagree, UNIX_EPOCH).unwrap();
+        let old_thread = fs::read(&thread_path).unwrap();
+        let paths = ScenarioPaths {
+            policy: policy.clone(),
+            thread: thread_path.clone(),
+            scenario: thread_path.with_file_name("community-scripted.json"),
+        };
+        let idle = scripted::inspect(&paths, UNIX_EPOCH).unwrap();
+        scripted::apply(
+            &paths,
+            &idle.revision,
+            ScenarioCommand::Start(ScriptedReply::ConstructiveCritique),
+            UNIX_EPOCH,
+        )
+        .unwrap();
+        let error = reset_with_replacement(
+            &policy,
+            &thread_path,
+            PersonaBlock::None,
+            UNIX_EPOCH,
+            |path, guard| {
+                guard.check(path)?;
+                assert_eq!(fs::read(path)?, old_thread);
+                let persisted: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&paths.scenario)?).unwrap();
+                assert_eq!(
+                    persisted["state"], "stopped",
+                    "cancellation precedes replacement"
+                );
+                assert_eq!(
+                    DirectoryLock::acquire(path).err().unwrap().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                Err(io::Error::other("injected thread replacement failure"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(fs::read(&thread_path).unwrap(), old_thread);
+        let cancelled = fs::read(&paths.scenario).unwrap();
+        let view = scripted::inspect(&paths, UNIX_EPOCH).unwrap();
+        assert_eq!(view.status, ScenarioStatus::Stopped);
+        assert!(view.persona_text.is_none());
+        assert!(scripted::apply(
+            &paths,
+            &view.revision,
+            ScenarioCommand::Start(ScriptedReply::ConstructiveCritique),
+            UNIX_EPOCH
+        )
+        .is_err());
+        let reset_thread = reset(&policy, &thread_path, PersonaBlock::None, UNIX_EPOCH).unwrap();
+        assert_eq!(reset_thread.reply, None);
+        assert_ne!(fs::read(&thread_path).unwrap(), old_thread);
+        assert_eq!(fs::read(&paths.scenario).unwrap(), cancelled);
+        let view = scripted::inspect(&paths, UNIX_EPOCH).unwrap();
+        assert_eq!(view.status, ScenarioStatus::Stopped);
+        assert!(scripted::apply(
+            &paths,
+            &view.revision,
+            ScenarioCommand::ShowPending,
+            UNIX_EPOCH
+        )
+        .unwrap()
+        .persona_text
+        .is_none());
+    }
 
     fn setup() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
