@@ -7,6 +7,7 @@ pub mod actions;
 pub mod introductions;
 pub mod permissions;
 pub mod queue;
+pub mod scripted;
 mod storage;
 pub mod thread;
 
