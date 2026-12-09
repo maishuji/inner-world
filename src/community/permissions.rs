@@ -16,7 +16,7 @@ use std::{
     time::SystemTime,
 };
 
-const VERSION: u64 = 2;
+const VERSION: u64 = 3;
 
 /// A persisted temporary or indefinite block for one persona.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,14 +48,15 @@ pub struct PersonaPolicy {
 /// Reload authoritative policy before each future delivery; evaluation does not refresh this snapshot.
 pub struct Policy {
     path: PathBuf,
-    snapshot: Option<Vec<u8>>,
+    pub(crate) snapshot: Option<Vec<u8>>,
+    pub(crate) introduction: super::introductions::IntroductionState,
     personas: BTreeMap<String, PersonaPolicy>,
     pub(crate) next_contact_id: u64,
     pub(crate) pending: Vec<super::queue::TakenSyntheticContact>,
 }
 
 impl Policy {
-    /// Load a strict version-1 or version-2 policy; a missing file is an empty, deny-by-default policy.
+    /// Load a strict version-1, version-2 or version-3 policy; a missing file is an empty, deny-by-default policy.
     pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
         storage::create_policy_parent(path)?;
@@ -66,16 +67,23 @@ impl Policy {
     pub(crate) fn load_locked(path: &Path, guard: &DirectoryLock) -> io::Result<Self> {
         guard.check(path)?;
         let path = path.to_owned();
-        let (snapshot, (personas, next_contact_id, pending)) = match fs::read(&path) {
+        let (snapshot, (personas, next_contact_id, pending, introduction)) = match fs::read(&path) {
             Ok(bytes) => (Some(bytes.clone()), decode(&bytes)?),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                (None, (BTreeMap::new(), 0, Vec::new()))
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (
+                None,
+                (
+                    BTreeMap::new(),
+                    0,
+                    Vec::new(),
+                    super::introductions::IntroductionState::NotOffered,
+                ),
+            ),
             Err(error) => return Err(error),
         };
         Ok(Self {
             path,
             snapshot,
+            introduction,
             personas,
             next_contact_id,
             pending,
@@ -84,14 +92,34 @@ impl Policy {
 
     /// Replace one stable persona's settings without changing its identity.
     /// Any non-`None` block immediately suppresses its pending contacts, even if expired.
+    /// For Rook/Kit it also terminally suppresses a NotOffered/Pending introduction.
     /// Unblocking before saving does not restore them; suppression and settings save together.
     pub fn set(&mut self, persona_id: impl Into<String>, settings: PersonaPolicy) {
         let persona_id = persona_id.into();
         if settings.block != PersonaBlock::None {
+            if super::introductions::is_participant(&persona_id) {
+                self.introduction.suppress();
+            }
             self.pending
                 .retain(|item| !item.contact.involves(&persona_id));
         }
         self.personas.insert(persona_id, settings);
+    }
+
+    // Acceptance changes admission, not block policy: replaying an expired block
+    // through set() would incorrectly suppress unrelated retained ledger records.
+    pub(crate) fn admit_introduction_subject(&mut self) {
+        let subject = self
+            .personas
+            .entry(super::introductions::KIT_ID.into())
+            .or_insert_with(|| PersonaPolicy {
+                nickname: "Kit".into(),
+                admitted: false,
+                may_post: true,
+                may_interrupt: false,
+                block: PersonaBlock::None,
+            });
+        subject.admitted = true;
     }
 
     /// Return the settings associated with a stable persona ID.
@@ -108,7 +136,12 @@ impl Policy {
 
     pub(crate) fn save_locked(&mut self, guard: &DirectoryLock) -> io::Result<()> {
         guard.check(&self.path)?;
-        let bytes = encode(&self.personas, self.next_contact_id, &self.pending)?;
+        let bytes = encode(
+            &self.personas,
+            self.next_contact_id,
+            &self.pending,
+            self.introduction,
+        )?;
         let current = match fs::read(&self.path) {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -218,6 +251,7 @@ fn encode(
     personas: &BTreeMap<String, PersonaPolicy>,
     next_contact_id: u64,
     pending: &[super::queue::TakenSyntheticContact],
+    introduction: super::introductions::IntroductionState,
 ) -> io::Result<Vec<u8>> {
     let mut records = Map::new();
     for (id, p) in personas {
@@ -239,7 +273,7 @@ fn encode(
         record.insert("block".into(), block);
         records.insert(id.clone(), Value::Object(record));
     }
-    serde_json::to_vec(&serde_json::json!({"version": VERSION, "personas": records, "next_contact_id": next_contact_id, "pending": pending}))
+    serde_json::to_vec(&serde_json::json!({"version": VERSION, "personas": records, "next_contact_id": next_contact_id, "pending": pending, "introduction": super::introductions::IntroductionRecord::new(introduction)}))
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
@@ -262,20 +296,32 @@ struct QueuePolicyDocument {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IntroductionPolicyDocument {
+    version: u64,
+    #[serde(deserialize_with = "deserialize_personas")]
+    personas: BTreeMap<String, PersonaRecord>,
+    next_contact_id: u64,
+    pending: Vec<super::queue::TakenSyntheticContact>,
+    #[serde(deserialize_with = "deserialize_object")]
+    introduction: super::introductions::IntroductionRecord,
+}
+
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum PolicyDocument {
+    Introduction(#[serde(deserialize_with = "deserialize_object")] IntroductionPolicyDocument),
     Queue(#[serde(deserialize_with = "deserialize_object")] QueuePolicyDocument),
-    Legacy(LegacyPolicyDocument),
+    Legacy(#[serde(deserialize_with = "deserialize_object")] LegacyPolicyDocument),
 }
 
 type DecodedPolicy = (
     BTreeMap<String, PersonaPolicy>,
     u64,
     Vec<super::queue::TakenSyntheticContact>,
+    super::introductions::IntroductionState,
 );
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct PersonaRecord {
     nickname: String,
     admitted: bool,
@@ -284,11 +330,33 @@ struct PersonaRecord {
     block: BlockRecord,
 }
 
+impl<'de> Deserialize<'de> for PersonaRecord {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Record {
+            nickname: String,
+            admitted: bool,
+            may_post: bool,
+            may_interrupt: bool,
+            block: BlockRecord,
+        }
+        let record: Record = deserialize_object(deserializer)?;
+        Ok(Self {
+            nickname: record.nickname,
+            admitted: record.admitted,
+            may_post: record.may_post,
+            may_interrupt: record.may_interrupt,
+            block: record.block,
+        })
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum BlockRecord {
     Named(String),
-    Deadline(DeadlineRecord),
+    Deadline(#[serde(deserialize_with = "deserialize_object")] DeadlineRecord),
 }
 
 #[derive(Deserialize)]
@@ -348,22 +416,34 @@ fn decode(bytes: &[u8]) -> io::Result<DecodedPolicy> {
     let invalid = |message: &str| io::Error::new(io::ErrorKind::InvalidData, message);
     let document: PolicyDocument = serde_json::from_slice(bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    let (personas, next_contact_id, pending) = match document {
-        PolicyDocument::Legacy(doc) if doc.version == 1 => (doc.personas, 0, Vec::new()),
-        PolicyDocument::Queue(doc) if doc.version == VERSION => {
-            if doc.pending.len() > super::queue::MAX_PENDING
-                || doc
-                    .pending
-                    .iter()
-                    .any(|item| item.id >= doc.next_contact_id)
-                || doc.pending.windows(2).any(|pair| pair[0].id >= pair[1].id)
-            {
-                return Err(invalid("invalid pending contact ledger"));
-            }
-            (doc.personas, doc.next_contact_id, doc.pending)
+    use super::introductions::IntroductionState;
+    let (personas, next_contact_id, pending, introduction) = match document {
+        PolicyDocument::Legacy(doc) if doc.version == 1 => {
+            (doc.personas, 0, Vec::new(), IntroductionState::NotOffered)
+        }
+        PolicyDocument::Queue(doc) if doc.version == 2 => (
+            doc.personas,
+            doc.next_contact_id,
+            doc.pending,
+            IntroductionState::NotOffered,
+        ),
+        PolicyDocument::Introduction(doc) if doc.version == VERSION => {
+            doc.introduction.validate()?;
+            (
+                doc.personas,
+                doc.next_contact_id,
+                doc.pending,
+                doc.introduction.state,
+            )
         }
         _ => return Err(invalid("unsupported policy version")),
     };
+    if pending.len() > super::queue::MAX_PENDING
+        || pending.iter().any(|item| item.id >= next_contact_id)
+        || pending.windows(2).any(|pair| pair[0].id >= pair[1].id)
+    {
+        return Err(invalid("invalid pending contact ledger"));
+    }
     let personas = personas
         .into_iter()
         .map(|(id, record)| {
@@ -398,7 +478,7 @@ fn decode(bytes: &[u8]) -> io::Result<DecodedPolicy> {
             ))
         })
         .collect::<io::Result<_>>()?;
-    Ok((personas, next_contact_id, pending))
+    Ok((personas, next_contact_id, pending, introduction))
 }
 
 #[cfg(test)]
@@ -423,6 +503,21 @@ mod tests {
             may_interrupt: interruptions,
             block: PersonaBlock::None,
         }
+    }
+
+    #[test]
+    fn successful_save_migrates_to_v3_retaining_the_ledger() {
+        let (_dir, path) = temp_store();
+        let bytes = br#"{"version":2,"personas":{},"next_contact_id":7,"pending":[]}"#;
+        fs::write(&path, bytes).unwrap();
+        let mut policy = Policy::load(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        policy.save().unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["version"], 3);
+        assert_eq!(saved["next_contact_id"], 7);
+        assert_eq!(saved["pending"], serde_json::json!([]));
+        assert_eq!(saved["introduction"]["state"], "NotOffered");
     }
 
     #[test]
