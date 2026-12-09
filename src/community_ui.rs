@@ -1,5 +1,8 @@
 use carnet_echo::community::{
     actions,
+    introductions::{
+        self, IntroductionDecision, IntroductionIntent, IntroductionState, IntroductionView,
+    },
     permissions::{PersonaBlock, PersonaPolicy, Policy},
     thread::{SuppliedReply, Thread},
     ContactBlocks,
@@ -11,6 +14,49 @@ const STORE_NAME: &str = "community-demo-thread.json";
 const POLICY_NAME: &str = "community-demo-permissions.json";
 const PERSONA_ID: &str = "persona:synthetic-01";
 const NICKNAME: &str = "Rook";
+
+fn introduction_status(state: IntroductionState) -> &'static str {
+    match state {
+        IntroductionState::NotOffered => "Aucune introduction consultée.",
+        IntroductionState::Pending => {
+            "Introduction consultée ; réponse du propriétaire en attente."
+        }
+        IntroductionState::Accepted => "Introduction acceptée.",
+        IntroductionState::Declined => "Introduction refusée.",
+        IntroductionState::Suppressed => "Introduction indisponible selon l’état actuel des accès.",
+    }
+}
+
+fn introduction_terms(view: &IntroductionView) -> String {
+    let kit = &view.subject;
+    match &kit.policy {
+        None => "En cas d’acceptation : Kit sera admis avec publication autorisée et interruption non autorisée. Aucune conversation n’est créée.".into(),
+        Some(policy) => {
+            let post = if policy.may_post { "autorisée" } else { "non autorisée" };
+            let interrupt = if policy.may_interrupt { "autorisée" } else { "non autorisée" };
+            let block = match policy.block {
+                PersonaBlock::None => "aucun".to_owned(),
+                PersonaBlock::Indefinitely => "indéfini".to_owned(),
+                PersonaBlock::Until(deadline) => format!("jusqu’au {} (UTC)", chrono::DateTime::<chrono::Utc>::from(deadline).to_rfc3339()),
+            };
+            format!("En cas d’acceptation, seule l’admission de Kit change. Son nom affiché « {} », publication {post}, interruption {interrupt} et blocage {block} sont conservés. Aucune conversation n’est créée.", policy.nickname)
+        }
+    }
+}
+
+fn decide_introduction(
+    directory: &Path,
+    displayed: &mut Option<IntroductionIntent>,
+    decision: IntroductionDecision,
+) -> std::io::Result<IntroductionView> {
+    let intent = displayed.take().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Aucune intention affichée ; consultez à nouveau l’introduction.",
+        )
+    })?;
+    introductions::decide(directory, &intent, decision, SystemTime::now())
+}
 
 fn error_text(error: std::io::Error) -> String {
     match error.kind() {
@@ -319,6 +365,12 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
     let retry = gtk::Button::with_label("Réessayer de charger la politique");
     let discard = gtk::Button::with_label("Supprimer le fil de démonstration et recommencer");
     let stop = gtk::Button::with_label("Arrêter");
+    let consult = gtk::Button::with_label("Consulter l’introduction Rook → Kit");
+    let introduction_status_label = gtk::Label::new(None);
+    introduction_status_label.set_wrap(true);
+    introduction_status_label.set_xalign(0.0);
+    layout.append(&introduction_status_label);
+    layout.append(&consult);
     for button in [&admit, &block, &retry, &discard, &stop] {
         layout.append(button);
     }
@@ -327,7 +379,25 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
     let state = Rc::new(RefCell::new(initial_thread));
     let settings = Rc::new(RefCell::new(initial_settings));
     let block_intent = Rc::new(std::cell::Cell::new(false));
+    let displayed_intent: Rc<RefCell<Option<IntroductionIntent>>> = Rc::new(RefCell::new(None));
+    let introduction_status_widget = introduction_status_label.clone();
+    let introduction_consult_button = consult.clone();
+    if let Ok(view) = introductions::inspect(&policy_path, SystemTime::now()) {
+        introduction_status_widget.set_text(introduction_status(view.state));
+        introduction_consult_button.set_sensitive(
+            matches!(
+                view.state,
+                IntroductionState::NotOffered | IntroductionState::Pending
+            ) && view.introducer.may_post,
+        );
+    } else {
+        introduction_status_widget
+            .set_text("Impossible de consulter l’état de l’introduction ; vérifiez la politique.");
+        introduction_consult_button.set_sensitive(false);
+    }
     let refresh = Rc::new({
+        let introduction_status_widget = introduction_status_widget.clone();
+        let introduction_consult_button = introduction_consult_button.clone();
         let block_intent = block_intent.clone();
         let state = state.clone();
         let settings = settings.clone();
@@ -341,72 +411,178 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let discard = discard.clone();
         let path = path.clone();
         let policy_path = policy_path.clone();
-        move || match Policy::load(&policy_path) {
-            Err(error) => {
-                *settings.borrow_mut() = None;
-                *state.borrow_mut() = None;
-                display_thread(
-                    None,
-                    &ThreadWidgets {
-                        persona: &persona,
-                        opening: &opening,
-                        reply_label: &reply_label,
-                        status: &status,
-                        replies: &replies,
-                    },
-                    false,
-                    None,
-                );
-                status.set_text(&policy_error(error));
-                admit.set_sensitive(false);
-                block.set_sensitive(false);
-                discard.set_sensitive(false);
-            }
-            Ok(policy) => {
-                let current = policy.get(PERSONA_ID).cloned();
-                let permitted = allowed(&policy);
-                let blocked = current
-                    .as_ref()
-                    .is_some_and(|p| actively_blocked(p.block, SystemTime::now()));
-                *settings.borrow_mut() = current.clone();
-                if permitted {
-                    match actions::open(&policy_path, &path, SystemTime::now()) {
-                        Ok(thread) => *state.borrow_mut() = Some(thread),
-                        Err(error) => {
-                            *state.borrow_mut() = None;
-                            status.set_text(&error_text(error));
-                        }
-                    }
-                } else {
-                    *state.borrow_mut() = None;
+        move || {
+            match introductions::inspect(&policy_path, SystemTime::now()) {
+                Ok(view) => {
+                    introduction_status_widget.set_text(introduction_status(view.state));
+                    introduction_consult_button.set_sensitive(
+                        matches!(
+                            view.state,
+                            IntroductionState::NotOffered | IntroductionState::Pending
+                        ) && view.introducer.may_post,
+                    );
                 }
-                display_thread(
-                    state.borrow().as_ref(),
-                    &ThreadWidgets {
-                        persona: &persona,
-                        opening: &opening,
-                        reply_label: &reply_label,
-                        status: &status,
-                        replies: &replies,
-                    },
-                    blocked,
-                    current.as_ref(),
-                );
-                admit.set_visible(current.as_ref().is_none_or(|p| !p.admitted));
-                admit.set_sensitive(current.as_ref().is_none_or(|p| !p.admitted));
-                block.set_visible(current.as_ref().is_some_and(|p| p.admitted));
-                block_intent.set(blocked);
-                block.set_label(if blocked {
-                    "Débloquer la persona"
-                } else {
-                    "Bloquer la persona"
-                });
-                block.set_sensitive(current.as_ref().is_some_and(|p| p.admitted));
-                discard.set_sensitive(permitted && state.borrow().is_some());
+                Err(_) => {
+                    introduction_status_widget.set_text(
+                        "Impossible de consulter l’état de l’introduction ; vérifiez la politique.",
+                    );
+                    introduction_consult_button.set_sensitive(false);
+                }
+            }
+            match Policy::load(&policy_path) {
+                Err(error) => {
+                    *settings.borrow_mut() = None;
+                    *state.borrow_mut() = None;
+                    display_thread(
+                        None,
+                        &ThreadWidgets {
+                            persona: &persona,
+                            opening: &opening,
+                            reply_label: &reply_label,
+                            status: &status,
+                            replies: &replies,
+                        },
+                        false,
+                        None,
+                    );
+                    status.set_text(&policy_error(error));
+                    admit.set_sensitive(false);
+                    block.set_sensitive(false);
+                    discard.set_sensitive(false);
+                }
+                Ok(policy) => {
+                    let current = policy.get(PERSONA_ID).cloned();
+                    let permitted = allowed(&policy);
+                    let blocked = current
+                        .as_ref()
+                        .is_some_and(|p| actively_blocked(p.block, SystemTime::now()));
+                    *settings.borrow_mut() = current.clone();
+                    if permitted {
+                        match actions::open(&policy_path, &path, SystemTime::now()) {
+                            Ok(thread) => *state.borrow_mut() = Some(thread),
+                            Err(error) => {
+                                *state.borrow_mut() = None;
+                                status.set_text(&error_text(error));
+                            }
+                        }
+                    } else {
+                        *state.borrow_mut() = None;
+                    }
+                    display_thread(
+                        state.borrow().as_ref(),
+                        &ThreadWidgets {
+                            persona: &persona,
+                            opening: &opening,
+                            reply_label: &reply_label,
+                            status: &status,
+                            replies: &replies,
+                        },
+                        blocked,
+                        current.as_ref(),
+                    );
+                    admit.set_visible(current.as_ref().is_none_or(|p| !p.admitted));
+                    admit.set_sensitive(current.as_ref().is_none_or(|p| !p.admitted));
+                    block.set_visible(current.as_ref().is_some_and(|p| p.admitted));
+                    block_intent.set(blocked);
+                    block.set_label(if blocked {
+                        "Débloquer la persona"
+                    } else {
+                        "Bloquer la persona"
+                    });
+                    block.set_sensitive(current.as_ref().is_some_and(|p| p.admitted));
+                    discard.set_sensitive(permitted && state.borrow().is_some());
+                }
             }
         }
     });
     refresh();
+
+    {
+        let policy_path = policy_path.clone();
+        let window = window.clone();
+        let status = introduction_status_label.clone();
+        let refresh = refresh.clone();
+        let displayed_intent = displayed_intent.clone();
+        consult.connect_clicked(move |_| {
+            match introductions::present(&policy_path, SystemTime::now()) {
+                Ok(view) if view.state == IntroductionState::Pending => {
+                    let terms_text = introduction_terms(&view);
+                    let Some(intent) = view.intent else {
+                        *displayed_intent.borrow_mut() = None;
+                        refresh();
+                        status.set_text("Introduction périmée ou indisponible ; consultez à nouveau pour rouvrir les termes.");
+                        return;
+                    };
+                    *displayed_intent.borrow_mut() = Some(intent);
+                    status.set_text(introduction_status(view.state));
+                    let dialog = gtk::Dialog::builder()
+                        .title("Introduction simulée — Rook présente Kit")
+                        .transient_for(&window)
+                        .modal(true)
+                        .destroy_with_parent(true)
+                        .default_width(520)
+                        .build();
+                    let terms = gtk::Label::new(Some(&terms_text));
+                    terms.set_wrap(true);
+                    terms.set_xalign(0.0);
+                    dialog.content_area().append(&terms);
+                    dialog.add_button("Refuser l’introduction Rook → Kit", gtk::ResponseType::Reject);
+                    dialog.add_button("Accepter l’introduction Rook → Kit", gtk::ResponseType::Accept);
+                    dialog.add_button("Fermer sans répondre", gtk::ResponseType::Cancel);
+                    dialog.set_default_response(gtk::ResponseType::Cancel);
+                    dialog.connect_close_request({
+                        let displayed_intent = displayed_intent.clone();
+                        move |_| {
+                            *displayed_intent.borrow_mut() = None;
+                            gtk::glib::Propagation::Proceed
+                        }
+                    });
+                    let policy_path = policy_path.clone();
+                    let displayed_intent = displayed_intent.clone();
+                    let status = status.clone();
+                    let refresh = refresh.clone();
+                    dialog.connect_response(move |dialog, response| {
+                        let choice = match response {
+                            gtk::ResponseType::Accept => Some(IntroductionDecision::Accept),
+                            gtk::ResponseType::Reject => Some(IntroductionDecision::Decline),
+                            _ => None,
+                        };
+                        if let Some(choice) = choice {
+                            let result = decide_introduction(
+                                &policy_path,
+                                &mut displayed_intent.borrow_mut(),
+                                choice,
+                            );
+                            match result {
+                                Ok(result) => {
+                                    status.set_text(introduction_status(result.state));
+                                    refresh();
+                                }
+                                Err(error) => {
+                                    refresh();
+                                    status.set_text(&format!("Décision non appliquée : {error}. Consultez explicitement à nouveau l’introduction avant toute décision."));
+                                }
+                            }
+                        } else {
+                            *displayed_intent.borrow_mut() = None;
+                        }
+                        dialog.close();
+                    });
+                    dialog.present();
+                }
+                Ok(view) => {
+                    *displayed_intent.borrow_mut() = None;
+                    status.set_text(introduction_status(view.state));
+                    refresh();
+                }
+                Err(error) => {
+                    *displayed_intent.borrow_mut() = None;
+                    refresh();
+                    status.set_text(&format!("Introduction indisponible : {error}. Vérifiez la politique et consultez à nouveau explicitement."));
+                }
+            }
+        });
+    }
 
     {
         let policy_path = policy_path.clone();
@@ -781,6 +957,113 @@ mod tests {
         );
         assert!(message.contains("/tmp/community-demo-thread.json"));
         assert!(message.contains("Vérifiez les droits d’écriture"));
+    }
+
+    fn offered_introduction(path: &Path) -> IntroductionView {
+        admit_persona(&path.join(POLICY_NAME)).unwrap();
+        introductions::present(path.join(POLICY_NAME), SystemTime::now()).unwrap()
+    }
+
+    #[test]
+    fn introduction_terms_explain_missing_kit_defaults_and_neutral_status() {
+        let directory = tempfile::tempdir().unwrap();
+        let view = offered_introduction(directory.path());
+        let terms = introduction_terms(&view);
+        assert!(terms.contains("publication autorisée"));
+        assert!(terms.contains("interruption non autorisée"));
+        assert!(terms.contains("Aucune conversation n’est créée"));
+        assert_eq!(
+            introduction_status(IntroductionState::NotOffered),
+            "Aucune introduction consultée."
+        );
+        assert_eq!(
+            introduction_status(IntroductionState::Declined),
+            "Introduction refusée."
+        );
+    }
+
+    #[test]
+    fn introduction_terms_report_existing_kit_rights_nickname_and_block() {
+        let directory = tempfile::tempdir().unwrap();
+        admit_persona(&directory.path().join(POLICY_NAME)).unwrap();
+        let mut policy = Policy::load(directory.path().join(POLICY_NAME)).unwrap();
+        policy.set(
+            "persona:synthetic-02",
+            PersonaPolicy {
+                nickname: "Kit personnalisé".into(),
+                admitted: false,
+                may_post: false,
+                may_interrupt: true,
+                block: PersonaBlock::None,
+            },
+        );
+        policy.save().unwrap();
+        let view =
+            introductions::present(directory.path().join(POLICY_NAME), SystemTime::now()).unwrap();
+        let terms = introduction_terms(&view);
+        assert!(terms.contains("seule l’admission de Kit change"));
+        assert!(terms.contains("Kit personnalisé"));
+        assert!(terms.contains("publication non autorisée"));
+        assert!(terms.contains("interruption autorisée"));
+        assert!(terms.contains("blocage aucun"));
+    }
+
+    #[test]
+    fn stale_introduction_decision_consumes_displayed_intent_without_mutating_policy() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut view = offered_introduction(directory.path());
+        let mut displayed = view.intent.take();
+        let mut policy = Policy::load(directory.path().join(POLICY_NAME)).unwrap();
+        policy.set(
+            "unrelated",
+            PersonaPolicy {
+                nickname: "Other".into(),
+                admitted: false,
+                may_post: false,
+                may_interrupt: false,
+                block: PersonaBlock::None,
+            },
+        );
+        policy.save().unwrap();
+
+        let error = decide_introduction(
+            &directory.path().join(POLICY_NAME),
+            &mut displayed,
+            IntroductionDecision::Accept,
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(displayed.is_none());
+        assert_eq!(
+            introductions::inspect(directory.path().join(POLICY_NAME), SystemTime::now())
+                .unwrap()
+                .state,
+            IntroductionState::Pending
+        );
+        assert!(decide_introduction(
+            &directory.path().join(POLICY_NAME),
+            &mut displayed,
+            IntroductionDecision::Accept
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn decision_io_error_consumes_displayed_intent() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut view = offered_introduction(directory.path());
+        let mut displayed = view.intent.take();
+        let policy_path = directory.path().join(POLICY_NAME);
+        fs::write(&policy_path, b"invalid policy").unwrap();
+
+        let error =
+            decide_introduction(&policy_path, &mut displayed, IntroductionDecision::Decline)
+                .unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(displayed.is_none());
+        assert_eq!(fs::read(&policy_path).unwrap(), b"invalid policy");
     }
 
     #[test]
