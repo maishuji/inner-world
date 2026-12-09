@@ -1051,18 +1051,19 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let restart = restart_scenario.clone();
         let window = window.clone();
         move |_| {
-            match apply_scripted_monotonic(&paths, current.borrow().as_ref(), ScenarioCommand::Stop)
-            {
+            let result =
+                apply_scripted_monotonic(&paths, current.borrow().as_ref(), ScenarioCommand::Stop);
+            match result {
                 Ok(view) => {
                     render_scripted_view(&view, &status_label, &content, &guidance, &restart);
                     *current.borrow_mut() = Some(view);
+                    window.close();
                 }
                 Err(error) => {
                     reload();
                     status_label.set_text(&scripted_error(error));
                 }
             }
-            window.close();
         }
     });
     window.present();
