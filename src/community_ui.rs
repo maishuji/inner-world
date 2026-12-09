@@ -506,7 +506,10 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         consult.connect_clicked(move |_| {
             match introductions::present(&policy_path, SystemTime::now()) {
                 Ok(view) if view.state == IntroductionState::Pending => {
-                    let terms_text = introduction_terms(&view);
+                    let terms_text = format!(
+                                            "Rook et Kit sont des personas simulées. Aucun message antérieur ne sera transmis à Kit.\n\n{}",
+                                            introduction_terms(&view)
+                                        );
                     let Some(intent) = view.intent else {
                         *displayed_intent.borrow_mut() = None;
                         refresh();
@@ -560,7 +563,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                                 }
                                 Err(error) => {
                                     refresh();
-                                    status.set_text(&format!("Décision non appliquée : {error}. Consultez explicitement à nouveau l’introduction avant toute décision."));
+                                    status.set_text(&format!("Impossible de confirmer la décision : {error}. Une sauvegarde peut avoir pris effet. Vérifiez l’état rechargé en consultant à nouveau l’introduction avant toute décision."));
                                 }
                             }
                         } else {
