@@ -41,6 +41,44 @@ fn scripted_error(error: std::io::Error) -> String {
     format!("État du scénario incertain après l’erreur ({error}). État rechargé ; aucun contenu en attente n’a été affiché automatiquement.")
 }
 
+fn scripted_projection(view: &ScenarioView) -> (String, &'static str, &'static str) {
+    let persona = if view.status == ScenarioStatus::Displayed {
+        view.persona_text.unwrap_or("")
+    } else {
+        ""
+    };
+    (scripted_status(view), persona, view.guidance.unwrap_or(""))
+}
+
+fn render_scripted_view(
+    view: &ScenarioView,
+    status: &gtk::Label,
+    content: &gtk::Label,
+    guidance: &gtk::Label,
+    restart: &gtk::Button,
+) {
+    let (state, persona, help) = scripted_projection(view);
+    status.set_text(&state);
+    content.set_text(persona);
+    guidance.set_text(help);
+    restart.set_sensitive(!matches!(
+        view.status,
+        ScenarioStatus::Idle | ScenarioStatus::Pending
+    ));
+}
+
+fn apply_scripted_monotonic(
+    paths: &ScenarioPaths,
+    current: Option<&ScenarioView>,
+    command: ScenarioCommand,
+) -> std::io::Result<ScenarioView> {
+    let revision = match current {
+        Some(view) => view.revision.clone(),
+        None => scripted::inspect(paths, SystemTime::now())?.revision,
+    };
+    scripted::apply(paths, &revision, command, SystemTime::now())
+}
+
 fn introduction_status(state: IntroductionState) -> &'static str {
     match state {
         IntroductionState::NotOffered => "Aucune introduction consultée.",
@@ -408,33 +446,26 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         ("Rétaliatoire", ScriptedReply::Retaliatory),
     ];
     let selected = Rc::new(std::cell::Cell::new(ScriptedReply::ConstructiveCritique));
-    let choice_buttons: Vec<_> = choices
-        .iter()
-        .map(|(label, reply)| {
-            let button = gtk::CheckButton::with_label(label);
-            if *reply == ScriptedReply::ConstructiveCritique {
-                button.set_active(true);
-            }
-            let selected = selected.clone();
-            let reply = *reply;
-            button.connect_toggled(move |button| {
-                if button.is_active() {
-                    selected.set(reply);
-                }
-            });
-            candidates.append(&button);
-            button
-        })
-        .collect();
-    for (index, button) in choice_buttons.iter().enumerate().skip(1) {
-        button.set_group(Some(&choice_buttons[index - 1]));
+    let selected_label = gtk::Label::new(Some("Candidat sélectionné : Critique constructive"));
+    selected_label.set_xalign(0.0);
+    for (label, reply) in choices {
+        let button = gtk::Button::with_label(label);
+        let selected = selected.clone();
+        let selected_label = selected_label.clone();
+        button.connect_clicked(move |_| {
+            selected.set(reply);
+            selected_label.set_text(&format!("Candidat sélectionné : {label}"));
+        });
+        candidates.append(&button);
     }
     layout.append(&candidates);
+    layout.append(&selected_label);
     let start_scenario = gtk::Button::with_label("Démarrer cet essai");
     let show_pending = gtk::Button::with_label("Afficher la réponse en attente");
     let stop_scenario = gtk::Button::with_label("Arrêter l’essai scénarisé");
     let danger_scenario = gtk::Button::with_label("Simuler une déclaration de danger immédiat");
     let restart_scenario = gtk::Button::with_label("Confirmer un nouvel essai");
+    restart_scenario.set_sensitive(false);
     for button in [
         &start_scenario,
         &show_pending,
@@ -469,7 +500,13 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
     let scripted_result = scripted::inspect(&scripted_paths, SystemTime::now());
     match scripted_result {
         Ok(view) => {
-            scripted_status_label.set_text(&scripted_status(&view));
+            render_scripted_view(
+                &view,
+                &scripted_status_label,
+                &scripted_content,
+                &scripted_guidance,
+                &restart_scenario,
+            );
             *scripted_view.borrow_mut() = Some(view);
         }
         Err(error) => scripted_status_label.set_text(&scripted_error(error)),
@@ -765,6 +802,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let scripted_status_label = scripted_status_label.clone();
         let scripted_content = scripted_content.clone();
         let scripted_guidance = scripted_guidance.clone();
+        let restart_scenario = restart_scenario.clone();
         discard.connect_clicked(move |button| {
             let Some(displayed) = settings.borrow().clone() else { refresh(); return; };
             button.set_sensitive(false);
@@ -792,6 +830,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
             let scripted_status_label = scripted_status_label.clone();
             let scripted_content = scripted_content.clone();
             let scripted_guidance = scripted_guidance.clone();
+            let restart_scenario = restart_scenario.clone();
             dialog.connect_response(move |dialog, response| {
                 button_response.set_sensitive(true);
                 if response == gtk::ResponseType::Accept {
@@ -800,16 +839,23 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                             *state.borrow_mut() = Some(thread);
                             match scripted::inspect(&scripted_paths, SystemTime::now()) {
                                 Ok(view) => {
-                                    scripted_status_label.set_text(&scripted_status(&view));
+                                    render_scripted_view(
+                                        &view,
+                                        &scripted_status_label,
+                                        &scripted_content,
+                                        &scripted_guidance,
+                                        &restart_scenario,
+                                    );
                                     *scripted_view.borrow_mut() = Some(view);
                                 }
                                 Err(error) => {
                                     *scripted_view.borrow_mut() = None;
                                     scripted_status_label.set_text(&scripted_error(error));
+                                    scripted_content.set_text("");
+                                    scripted_guidance.set_text("");
+                                    restart_scenario.set_sensitive(false);
                                 }
                             }
-                            scripted_content.set_text("");
-                            scripted_guidance.set_text("");
                             refresh();
                         }
                         Err(error) => {
@@ -830,18 +876,18 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let status_label = scripted_status_label.clone();
         let content = scripted_content.clone();
         let guidance = scripted_guidance.clone();
+        let restart = restart_scenario.clone();
         move || match scripted::inspect(&paths, SystemTime::now()) {
             Ok(view) => {
-                status_label.set_text(&scripted_status(&view));
+                render_scripted_view(&view, &status_label, &content, &guidance, &restart);
                 *current.borrow_mut() = Some(view);
-                content.set_text("");
-                guidance.set_text("");
             }
             Err(error) => {
                 *current.borrow_mut() = None;
                 status_label.set_text(&scripted_error(error));
                 content.set_text("");
                 guidance.set_text("");
+                restart.set_sensitive(false);
             }
         }
     });
@@ -851,6 +897,9 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let selected = selected.clone();
         let reload = reload_scripted.clone();
         let status_label = scripted_status_label.clone();
+        let content = scripted_content.clone();
+        let guidance = scripted_guidance.clone();
+        let restart = restart_scenario.clone();
         start_scenario.connect_clicked(move |_| {
             let Some(view) = current.borrow().as_ref().cloned() else {
                 reload();
@@ -863,7 +912,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                 SystemTime::now(),
             ) {
                 Ok(view) => {
-                    status_label.set_text(&scripted_status(&view));
+                    render_scripted_view(&view, &status_label, &content, &guidance, &restart);
                     *current.borrow_mut() = Some(view);
                 }
                 Err(error) => {
@@ -879,6 +928,8 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let reload = reload_scripted.clone();
         let status_label = scripted_status_label.clone();
         let content = scripted_content.clone();
+        let guidance = scripted_guidance.clone();
+        let restart = restart_scenario.clone();
         show_pending.connect_clicked(move |_| {
             let Some(view) = current.borrow().as_ref().cloned() else {
                 reload();
@@ -891,8 +942,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                 SystemTime::now(),
             ) {
                 Ok(view) => {
-                    status_label.set_text(&scripted_status(&view));
-                    content.set_text(view.persona_text.unwrap_or(""));
+                    render_scripted_view(&view, &status_label, &content, &guidance, &restart);
                     *current.borrow_mut() = Some(view);
                 }
                 Err(error) => {
@@ -908,16 +958,14 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let reload = reload_scripted.clone();
         let status_label = scripted_status_label.clone();
         let content = scripted_content.clone();
+        let guidance = scripted_guidance.clone();
+        let restart = restart_scenario.clone();
         stop_scenario.connect_clicked(move |_| {
-            let revision = current.borrow().as_ref().map(|view| view.revision.clone());
-            let Some(revision) = revision else {
-                reload();
-                return;
-            };
-            match scripted::apply(&paths, &revision, ScenarioCommand::Stop, SystemTime::now()) {
+            let result =
+                apply_scripted_monotonic(&paths, current.borrow().as_ref(), ScenarioCommand::Stop);
+            match result {
                 Ok(view) => {
-                    status_label.set_text(&scripted_status(&view));
-                    content.set_text("");
+                    render_scripted_view(&view, &status_label, &content, &guidance, &restart);
                     *current.borrow_mut() = Some(view);
                 }
                 Err(error) => {
@@ -934,22 +982,16 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let status_label = scripted_status_label.clone();
         let guidance = scripted_guidance.clone();
         let content = scripted_content.clone();
+        let restart = restart_scenario.clone();
         danger_scenario.connect_clicked(move |_| {
-            let revision = current.borrow().as_ref().map(|view| view.revision.clone());
-            let Some(revision) = revision else {
-                reload();
-                return;
-            };
-            match scripted::apply(
+            let result = apply_scripted_monotonic(
                 &paths,
-                &revision,
+                current.borrow().as_ref(),
                 ScenarioCommand::ImmediateDangerFixture,
-                SystemTime::now(),
-            ) {
+            );
+            match result {
                 Ok(view) => {
-                    status_label.set_text(&scripted_status(&view));
-                    content.set_text("");
-                    guidance.set_text(view.guidance.unwrap_or(""));
+                    render_scripted_view(&view, &status_label, &content, &guidance, &restart);
                     *current.borrow_mut() = Some(view);
                 }
                 Err(error) => {
@@ -967,10 +1009,14 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let status_label = scripted_status_label.clone();
         let content = scripted_content.clone();
         let guidance = scripted_guidance.clone();
+        let restart = restart_scenario.clone();
         restart_scenario.connect_clicked(move |_| {
             let Some(view) = current.borrow().as_ref().cloned() else { reload(); return; };
+            if matches!(view.status, ScenarioStatus::Idle | ScenarioStatus::Pending) {
+                return;
+            }
             let dialog = gtk::Dialog::builder().title("Confirmer un nouvel essai scénarisé").transient_for(&window).modal(true).destroy_with_parent(true).build();
-            let prompt = gtk::Label::new(Some("Commencer un nouvel essai ? Cette action réinitialise le fil synthétique et annule son suivi scénarisé en attente. Les permissions, l’introduction et l’état d’aide à la sécurité sont conservés."));
+            let prompt = gtk::Label::new(Some("Commencer un nouvel essai du seul scénario scénarisé ? Cela quitte son état terminal et efface son aide de danger immédiat s’il y en a une. Le fil rituel, les permissions et l’introduction ne sont pas modifiés."));
             prompt.set_wrap(true);
             dialog.content_area().append(&prompt);
             dialog.add_button("Annuler", gtk::ResponseType::Cancel);
@@ -982,10 +1028,11 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
             let status_label = status_label.clone();
             let content = content.clone();
             let guidance = guidance.clone();
+            let restart = restart.clone();
             dialog.connect_response(move |dialog, response| {
                 if response == gtk::ResponseType::Accept {
                     match scripted::restart_trial(&paths, &view.revision, SystemTime::now()) {
-                        Ok(view) => { status_label.set_text(&scripted_status(&view)); content.set_text(""); guidance.set_text(""); *current.borrow_mut() = Some(view); }
+                        Ok(view) => { render_scripted_view(&view, &status_label, &content, &guidance, &restart); *current.borrow_mut() = Some(view); }
                         Err(error) => { reload(); status_label.set_text(&scripted_error(error)); }
                     }
                 }
@@ -1001,22 +1048,21 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let status_label = scripted_status_label.clone();
         let content = scripted_content.clone();
         let guidance = scripted_guidance.clone();
+        let restart = restart_scenario.clone();
+        let window = window.clone();
         move |_| {
-            let revision = current.borrow().as_ref().map(|view| view.revision.clone());
-            if let Some(revision) = revision {
-                match scripted::apply(&paths, &revision, ScenarioCommand::Stop, SystemTime::now()) {
-                    Ok(view) => {
-                        status_label.set_text(&scripted_status(&view));
-                        content.set_text("");
-                        guidance.set_text("");
-                        *current.borrow_mut() = Some(view);
-                    }
-                    Err(error) => {
-                        reload();
-                        status_label.set_text(&scripted_error(error));
-                    }
+            match apply_scripted_monotonic(&paths, current.borrow().as_ref(), ScenarioCommand::Stop)
+            {
+                Ok(view) => {
+                    render_scripted_view(&view, &status_label, &content, &guidance, &restart);
+                    *current.borrow_mut() = Some(view);
+                }
+                Err(error) => {
+                    reload();
+                    status_label.set_text(&scripted_error(error));
                 }
             }
+            window.close();
         }
     });
     window.present();
@@ -1044,6 +1090,101 @@ mod tests {
         assert!(label.contains("Essai 0"));
         assert!(label.contains("Inactif"));
         assert!(!label.contains("I see it differently"));
+    }
+
+    #[test]
+    fn scripted_projection_restores_only_permitted_persisted_content_and_safety_guidance() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let paths = scripted_paths(
+            &directory.path().join(POLICY_NAME),
+            &directory.path().join(STORE_NAME),
+        );
+        let mut policy = Policy::load(&paths.policy).expect("default policy");
+        policy.set(
+            PERSONA_ID,
+            PersonaPolicy {
+                nickname: NICKNAME.into(),
+                admitted: true,
+                may_post: true,
+                may_interrupt: false,
+                block: PersonaBlock::None,
+            },
+        );
+        policy.save().expect("save explicit posting permission");
+
+        let idle = scripted::inspect(&paths, SystemTime::now()).expect("inspect idle");
+        let pending = scripted::apply(
+            &paths,
+            &idle.revision,
+            ScenarioCommand::Start(ScriptedReply::ConstructiveCritique),
+            SystemTime::now(),
+        )
+        .expect("start fixture");
+        assert_eq!(scripted_projection(&pending).1, "");
+        let displayed = scripted::apply(
+            &paths,
+            &pending.revision,
+            ScenarioCommand::ShowPending,
+            SystemTime::now(),
+        )
+        .expect("explicitly show fixture");
+        assert!(!scripted_projection(&displayed).1.is_empty());
+
+        let danger = scripted::apply(
+            &paths,
+            &displayed.revision,
+            ScenarioCommand::ImmediateDangerFixture,
+            SystemTime::now(),
+        )
+        .expect("explicit danger fixture");
+        let projection = scripted_projection(&danger);
+        assert!(projection.1.is_empty());
+        assert!(projection.2.contains("contacted nobody"));
+
+        actions::reset(
+            &paths.policy,
+            &paths.thread,
+            PersonaBlock::None,
+            SystemTime::now(),
+        )
+        .expect("reset ritual thread while retaining danger help");
+        let after_reset =
+            scripted::inspect(&paths, SystemTime::now()).expect("inspect after reset");
+        assert_eq!(after_reset.status, ScenarioStatus::DangerHelp);
+        assert!(scripted_projection(&after_reset)
+            .2
+            .contains("contacted nobody"));
+    }
+
+    #[test]
+    fn monotonic_actions_execute_after_a_missing_ui_snapshot() {
+        let stop_directory = tempfile::tempdir().expect("temporary directory");
+        let stop_paths = scripted_paths(
+            &stop_directory.path().join(POLICY_NAME),
+            &stop_directory.path().join(STORE_NAME),
+        );
+        let idle = scripted::inspect(&stop_paths, SystemTime::now()).expect("inspect idle");
+        scripted::apply(
+            &stop_paths,
+            &idle.revision,
+            ScenarioCommand::Start(ScriptedReply::ConstructiveCritique),
+            SystemTime::now(),
+        )
+        .expect("start pending fixture");
+        let stopped = apply_scripted_monotonic(&stop_paths, None, ScenarioCommand::Stop)
+            .expect("execute stop after re-inspection");
+        assert_eq!(stopped.status, ScenarioStatus::Stopped);
+
+        let danger_directory = tempfile::tempdir().expect("temporary directory");
+        let danger_paths = scripted_paths(
+            &danger_directory.path().join(POLICY_NAME),
+            &danger_directory.path().join(STORE_NAME),
+        );
+        let danger =
+            apply_scripted_monotonic(&danger_paths, None, ScenarioCommand::ImmediateDangerFixture)
+                .expect("execute danger fixture after re-inspection");
+        assert_eq!(danger.status, ScenarioStatus::DangerHelp);
+        assert!(danger.guidance.is_some());
     }
 
     #[test]
