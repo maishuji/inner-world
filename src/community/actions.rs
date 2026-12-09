@@ -65,6 +65,9 @@ pub fn reply(
 }
 
 /// Replace the validated fixture, retaining policy and requiring the displayed block.
+/// If present, the fixed sibling `community-scripted.json` is validated and cancelled
+/// under the same lock first. Danger help is preserved. This is not a two-file
+/// transaction: cancellation can persist even if the later thread replacement fails.
 pub fn reset(
     policy_path: &Path,
     thread_path: &Path,
@@ -78,6 +81,7 @@ pub fn reset(
         {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
+        super::scripted::cancel_for_reset(policy_path, thread_path, guard)?;
         thread::reset_locked(thread_path, guard).map_err(thread_error)
     })
 }
