@@ -336,6 +336,20 @@ fn display_thread(
         .for_each(|button| button.set_sensitive(available));
 }
 
+fn connect_disclosure_response_once(
+    dialog: &gtk::Dialog,
+    responded: Rc<std::cell::Cell<bool>>,
+    handler: impl Fn(gtk::ResponseType) + 'static,
+) {
+    dialog.connect_response(move |dialog, response| {
+        if responded.replace(true) {
+            return;
+        }
+        handler(response);
+        dialog.close();
+    });
+}
+
 pub(crate) fn build(app: &gtk::Application, directory: &Path) {
     let directory = match directory.canonicalize() {
         Ok(directory) => directory,
@@ -528,8 +542,6 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
     }
 
     let disclosure_paths = scripted_paths.clone();
-    let disclosure_trial: Rc<RefCell<Option<StubTrial>>> = Rc::new(RefCell::new(None));
-    let disclosure_review = Rc::new(RefCell::new(None));
 
     for (button, outcome) in [
         (disclosure_success, StubOutcome::Success),
@@ -537,10 +549,10 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
     ] {
         let window = window.clone();
         let paths = disclosure_paths.clone();
-        let trial_state = disclosure_trial.clone();
-        let review_state = disclosure_review.clone();
         let status = disclosure_status.clone();
         button.connect_clicked(move |_| {
+            let trial_state: Rc<RefCell<Option<StubTrial>>> = Rc::new(RefCell::new(None));
+            let review_state = Rc::new(RefCell::new(None));
             let mut trial = StubTrial::new(paths.clone(), outcome);
             let review = match trial.review() {
                 Ok(review) => review,
@@ -593,8 +605,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
             let response_trial_state = trial_state.clone();
             let response_review_state = review_state.clone();
             let response_status = status.clone();
-            dialog.connect_response(move |dialog, response| {
-                responded.set(true);
+            connect_disclosure_response_once(&dialog, responded, move |response| {
                 let displayed_review = response_review_state.borrow_mut().take();
                 if response == gtk::ResponseType::Accept {
                     let result = {
@@ -642,7 +653,6 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                     }
                     response_status.set_text("Essai local annulé ; aucune requête enregistrée.");
                 }
-                dialog.close();
             });
             dialog.present();
         });
@@ -1210,6 +1220,51 @@ mod tests {
     use super::*;
     use carnet_echo::community::thread;
     use std::fs;
+
+    #[test]
+    #[ignore = "requires a desktop display"]
+    fn disclosure_dialog_processes_only_its_first_response() {
+        gtk::init().expect("initialize GTK display");
+
+        let first = gtk::Dialog::new();
+        let first_status = gtk::Label::new(None);
+        let first_responses = Rc::new(RefCell::new(Vec::new()));
+        connect_disclosure_response_once(&first, Rc::new(std::cell::Cell::new(false)), {
+            let first_responses = first_responses.clone();
+            let first_status = first_status.clone();
+            move |response| {
+                first_responses.borrow_mut().push(response);
+                first_status.set_text(match response {
+                    gtk::ResponseType::Accept => "successful receipt retained",
+                    _ => "receipt overwritten by a duplicate response",
+                });
+            }
+        });
+        first.emit_by_name::<()>("response", &[&i32::from(gtk::ResponseType::Accept)]);
+        first.emit_by_name::<()>("response", &[&i32::from(gtk::ResponseType::Cancel)]);
+        assert_eq!(*first_responses.borrow(), [gtk::ResponseType::Accept]);
+        assert_eq!(first_status.text(), "successful receipt retained");
+
+        let second = gtk::Dialog::new();
+        let second_status = gtk::Label::new(None);
+        let second_responses = Rc::new(RefCell::new(Vec::new()));
+        connect_disclosure_response_once(&second, Rc::new(std::cell::Cell::new(false)), {
+            let second_responses = second_responses.clone();
+            let second_status = second_status.clone();
+            move |response| {
+                second_responses.borrow_mut().push(response);
+                second_status.set_text(match response {
+                    gtk::ResponseType::Cancel => "independent cancellation",
+                    _ => "another dialog overwrote this state",
+                });
+            }
+        });
+        second.emit_by_name::<()>("response", &[&i32::from(gtk::ResponseType::Cancel)]);
+        second.emit_by_name::<()>("response", &[&i32::from(gtk::ResponseType::Accept)]);
+        assert_eq!(*second_responses.borrow(), [gtk::ResponseType::Cancel]);
+        assert_eq!(first_status.text(), "successful receipt retained");
+        assert_eq!(second_status.text(), "independent cancellation");
+    }
 
     #[test]
     fn scripted_panel_uses_an_isolated_sidecar_and_safe_status_labels() {
