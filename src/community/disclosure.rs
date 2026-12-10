@@ -7,7 +7,7 @@ use super::{
     scripted::{self, ScenarioPaths, ScenarioRevision},
     storage::DirectoryLock,
 };
-use std::{io, os::unix::fs::MetadataExt, sync::Arc};
+use std::{fs::File, io, os::unix::fs::MetadataExt, sync::Arc};
 
 /// Immutable terms for the built-in synthetic recording only.
 #[derive(Debug, PartialEq, Eq)]
@@ -49,11 +49,12 @@ pub struct StubReceipt {
     pub request: Request,
 }
 /// Opaque, non-cloneable review capability.
+/// Owns an open thread handle, pinning its inode until consumed or dropped.
 pub struct DisclosureReview {
     identity: Arc<()>,
     generation: u64,
     revision: ScenarioRevision,
-    thread_identity: (u64, u64),
+    thread_file: File,
 }
 impl std::fmt::Debug for DisclosureReview {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -87,11 +88,11 @@ pub struct StubTrial {
     phase: Phase,
     requests: Vec<Request>,
 }
-// Exact bytes alone cannot detect reset of an already-pristine thread. Bind the
-// validated inode too, while the same cooperative directory lock is held.
-fn thread_identity(paths: &ScenarioPaths) -> io::Result<(u64, u64)> {
-    let metadata = std::fs::metadata(&paths.thread)?;
-    Ok((metadata.dev(), metadata.ino()))
+// Keep the reviewed inode alive for the capability's lifetime: identity numbers
+// alone permit ABA if repeated pristine resets free and then reuse that inode.
+// Both the validated target and held descriptor are inspected under the guard.
+fn file_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
+    (metadata.dev(), metadata.ino())
 }
 fn denied() -> io::Error {
     io::Error::from(io::ErrorKind::PermissionDenied)
@@ -118,14 +119,14 @@ impl StubTrial {
         if !eligible {
             return Err(denied());
         }
-        let thread_identity = thread_identity(&self.paths)?;
+        let thread_file = File::open(&self.paths.thread)?;
         self.generation = self.generation.checked_add(1).ok_or_else(denied)?;
         self.phase = Phase::Reviewing;
         Ok(DisclosureReview {
             identity: Arc::clone(&self.identity),
             generation: self.generation,
             revision: view.revision,
-            thread_identity,
+            thread_file,
         })
     }
     fn matches(&self, review: &DisclosureReview) -> bool {
@@ -151,7 +152,8 @@ impl StubTrial {
             return Err(denied());
         }
         if view.revision != confirmed.review.revision
-            || thread_identity(&self.paths)? != confirmed.review.thread_identity
+            || file_identity(&std::fs::metadata(&self.paths.thread)?)
+                != file_identity(&confirmed.review.thread_file.metadata()?)
         {
             return Err(io::Error::from(io::ErrorKind::WouldBlock));
         }
@@ -217,7 +219,7 @@ mod tests {
                 identity: Arc::clone(&review.identity),
                 generation: review.generation,
                 revision: review.revision.clone(),
-                thread_identity: review.thread_identity,
+                thread_file: review.thread_file.try_clone().unwrap(),
             };
             let confirmed = trial.confirm(review).unwrap();
             assert!(trial.confirm(duplicate).is_err());
@@ -226,7 +228,7 @@ mod tests {
                     identity: Arc::clone(&confirmed.review.identity),
                     generation: confirmed.review.generation,
                     revision: confirmed.review.revision.clone(),
-                    thread_identity: confirmed.review.thread_identity,
+                    thread_file: confirmed.review.thread_file.try_clone().unwrap(),
                 },
             };
             assert_eq!(
