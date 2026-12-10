@@ -292,3 +292,197 @@ fn policy_is_current_not_part_of_the_approved_revision_and_clock_is_fresh() {
     assert!(t.snapshot().is_empty());
     assert!(StubTrial::new(p, StubOutcome::Success).review().is_err());
 }
+
+// Inspect actual live descriptors, not allocator-dependent inode reuse timing.
+#[cfg(target_os = "linux")]
+#[test]
+fn reviewed_inode_is_pinned_through_confirmation_until_capability_drop() {
+    use std::os::unix::fs::MetadataExt;
+    let (_dir, p) = setup();
+    let original = fs::metadata(&p.thread).unwrap();
+    let identity = (original.dev(), original.ino());
+    let descriptors = || {
+        fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                let metadata = fs::metadata(&path).ok()?;
+                ((metadata.dev(), metadata.ino()) == identity).then_some(path)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(descriptors().is_empty());
+    let mut trial = StubTrial::new(p.clone(), StubOutcome::Success);
+    let review = trial.review().unwrap();
+    let pinned = descriptors();
+    assert_eq!(
+        pinned.len(),
+        1,
+        "review must retain a live thread descriptor"
+    );
+    let before = fs::read(&p.thread).unwrap();
+    for _ in 0..64 {
+        actions::reset(&p.policy, &p.thread, PersonaBlock::None, SystemTime::now()).unwrap();
+        let metadata = fs::metadata(&pinned[0]).unwrap();
+        assert_eq!((metadata.dev(), metadata.ino()), identity);
+        assert_eq!(metadata.nlink(), 0, "unlinked original inode stays pinned");
+        let current = fs::metadata(&p.thread).unwrap();
+        assert_ne!((current.dev(), current.ino()), identity);
+        assert_eq!(fs::read(&p.thread).unwrap(), before);
+    }
+    let confirmed = trial.confirm(review).unwrap();
+    assert_eq!(
+        descriptors(),
+        pinned,
+        "confirm transfers the same open handle"
+    );
+    trial.cancel();
+    assert_eq!(
+        descriptors(),
+        pinned,
+        "capability owns the handle, not the trial"
+    );
+    drop(confirmed);
+    assert!(
+        descriptors().is_empty(),
+        "dropping capability releases original inode"
+    );
+    assert!(trial.snapshot().is_empty());
+}
+#[test]
+fn repeated_pristine_resets_invalidate_review_and_confirmed_capabilities() {
+    for confirmed_first in [false, true] {
+        let (_dir, p) = setup();
+        let mut trial = StubTrial::new(p.clone(), StubOutcome::Success);
+        let mut review = Some(trial.review().unwrap());
+        let confirmed = confirmed_first.then(|| trial.confirm(review.take().unwrap()).unwrap());
+        let before = files(&p);
+        for _ in 0..64 {
+            actions::reset(&p.policy, &p.thread, PersonaBlock::None, SystemTime::now()).unwrap();
+        }
+        assert_eq!(files(&p), before);
+        let confirmed = confirmed.unwrap_or_else(|| trial.confirm(review.unwrap()).unwrap());
+        assert_eq!(
+            trial.send_once(confirmed).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(trial.snapshot().is_empty());
+        assert!(trial.review().is_err());
+    }
+}
+#[test]
+fn both_confirmed_same_generation_wrong_trial_send_only_spends_receiver() {
+    let (_dir, p) = setup();
+    let mut a = StubTrial::new(p.clone(), StubOutcome::Success);
+    let mut b = StubTrial::new(p, StubOutcome::Success);
+    let ar = a.review().unwrap();
+    let br = b.review().unwrap();
+    let ac = a.confirm(ar).unwrap();
+    let bc = b.confirm(br).unwrap();
+    assert_eq!(
+        a.send_once(bc).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert!(a.send_once(ac).is_err());
+    a.cancel();
+    assert!(a.review().is_err());
+    assert!(a.snapshot().is_empty());
+    assert!(b.snapshot().is_empty());
+    // The source is still Confirmed, not Spent: cancel permits a fresh review.
+    b.cancel();
+    let br = b.review().unwrap();
+    let bc = b.confirm(br).unwrap();
+    assert!(b.send_once(bc).is_ok());
+    assert_eq!(b.snapshot().len(), 1);
+}
+#[test]
+fn cancel_before_confirmation_invalidates_review_without_recording() {
+    let (_dir, p) = setup();
+    let before = files(&p);
+    let mut trial = StubTrial::new(p.clone(), StubOutcome::Success);
+    let review = trial.review().unwrap();
+    trial.cancel();
+    assert!(trial.confirm(review).is_err());
+    assert!(trial.snapshot().is_empty());
+    let review = trial.review().unwrap();
+    let confirmed = trial.confirm(review).unwrap();
+    assert!(trial.send_once(confirmed).is_ok());
+    assert_eq!(files(&p), before);
+}
+#[test]
+fn denied_review_can_retry_after_fresh_admission_without_calls() {
+    let (_dir, p) = setup();
+    rights(&p, true, false, PersonaBlock::None);
+    let mut trial = StubTrial::new(p.clone(), StubOutcome::Success);
+    assert_eq!(
+        trial.review().unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert!(trial.snapshot().is_empty());
+    rights(&p, true, true, PersonaBlock::None);
+    let review = trial.review().unwrap();
+    let confirmed = trial.confirm(review).unwrap();
+    assert!(trial.send_once(confirmed).is_ok());
+}
+#[test]
+fn unsafe_targets_deny_review_and_send_without_recording_or_writes() {
+    use std::os::unix::fs::symlink;
+    for after_confirm in [false, true] {
+        for target in 0..5 {
+            let (_dir, mut p) = setup();
+            let mut trial = StubTrial::new(p.clone(), StubOutcome::Success);
+            let confirmed = after_confirm.then(|| {
+                let review = trial.review().unwrap();
+                trial.confirm(review).unwrap()
+            });
+            match target {
+                0 => {
+                    fs::rename(&p.thread, p.thread.with_file_name("original.json")).unwrap();
+                    symlink(p.thread.with_file_name("original.json"), &p.thread).unwrap();
+                }
+                1 => {
+                    fs::rename(&p.policy, p.policy.with_file_name("original.json")).unwrap();
+                    symlink(p.policy.with_file_name("original.json"), &p.policy).unwrap();
+                }
+                2 => {
+                    fs::remove_file(&p.thread).unwrap();
+                    fs::create_dir(&p.thread).unwrap();
+                }
+                3 => {
+                    fs::remove_file(&p.thread).unwrap();
+                    fs::hard_link(&p.policy, &p.thread).unwrap();
+                }
+                4 => {
+                    // A cross-directory target must be rejected even when valid.
+                    let nested = p.thread.with_file_name("nested");
+                    fs::create_dir(&nested).unwrap();
+                    fs::rename(&p.thread, nested.join("thread.json")).unwrap();
+                    if !after_confirm {
+                        p.thread = nested.join("thread.json");
+                    } else {
+                        symlink(nested.join("thread.json"), &p.thread).unwrap();
+                    }
+                }
+                _ => unreachable!(),
+            }
+            // File snapshot excludes the deliberate directory targets.
+            let policy = fs::read(&p.policy).unwrap();
+            if let Some(confirmed) = confirmed {
+                assert_eq!(
+                    trial.send_once(confirmed).unwrap_err().kind(),
+                    io::ErrorKind::InvalidInput
+                );
+                assert!(trial.review().is_err());
+            } else {
+                let mut trial = StubTrial::new(p.clone(), StubOutcome::Success);
+                assert_eq!(
+                    trial.review().unwrap_err().kind(),
+                    io::ErrorKind::InvalidInput
+                );
+                assert!(trial.snapshot().is_empty());
+            }
+            assert!(trial.snapshot().is_empty());
+            assert_eq!(fs::read(&p.policy).unwrap(), policy);
+        }
+    }
+}
