@@ -66,7 +66,7 @@ The GTK dialog presents exact immutable terms and defaults to cancellation. Each
 
 Core tests provide positive and negative controls with the same recorder: no call on review/cancel, one exact call after approval, failure without fallback, unrelated-note sentinel, fresh permission denial, Stop/danger, reset invalidation, pinned descriptor lifetime and unsafe targets. The direct ignored GTK test executes duplicate responses and separate-dialog isolation. This is stub-boundary evidence, not network isolation or an approved remote trial.
 
-Normal-binary `tests/community_disclosure.py` is implemented but end-to-end results remain unverified: current AT-SPI application discovery times out, also for the existing demo. Static test defects found during review were corrected without weakening the danger denial contract. The direct GTK regression passes but does not substitute for the complete desktop flow or owner walkthrough. M2 remains incomplete.
+Normal-binary `tests/community_disclosure.py` now passes all five cases through the private AT-SPI runner, alongside the other five desktop scripts (21 tests total). The runner avoids the stale session accessibility socket without persistent preference changes. Accessible-name duplication and message-case assertions were corrected without weakening consent or danger denial. See the [validation evidence and owner walkthrough](../guides/community-validation.md) for reproduction and limits. These automated flows do not replace owner acceptance or cover all remaining M2 requirements; M2 remains incomplete.
 
 ## Owner acceptance and limits
 
