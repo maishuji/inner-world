@@ -239,3 +239,19 @@ pub(crate) fn cancel_for_reset(
     }
     Ok(())
 }
+
+// Caller retains the same guard through its in-memory recording operation.
+pub(crate) fn disclosure_snapshot(
+    paths: &ScenarioPaths,
+    guard: &DirectoryLock,
+) -> io::Result<(ScenarioView, bool)> {
+    let (policy, revision, record) = load(paths, guard)?;
+    let at = SystemTime::now();
+    let eligible = revision.0[0].is_some()
+        && allowed(&policy, at)
+        && !matches!(
+            record.state,
+            ScenarioStatus::Stopped | ScenarioStatus::DangerHelp
+        );
+    Ok((view(revision, &record, &policy, at), eligible))
+}
