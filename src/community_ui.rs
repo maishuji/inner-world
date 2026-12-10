@@ -1,5 +1,6 @@
 use carnet_echo::community::{
     actions,
+    disclosure::{StubOutcome, StubTrial},
     introductions::{
         self, IntroductionDecision, IntroductionIntent, IntroductionState, IntroductionView,
     },
@@ -424,6 +425,20 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
     scripted_heading.set_wrap(true);
     scripted_heading.set_xalign(0.0);
     layout.append(&scripted_heading);
+    let disclosure_heading = gtk::Label::new(Some("Preuve COM-07 — stub local uniquement. Conversation distante désactivée. Aucun réseau ni quota."));
+    disclosure_heading.set_wrap(true);
+    disclosure_heading.set_xalign(0.0);
+    layout.append(&disclosure_heading);
+    let disclosure_status = gtk::Label::new(Some("Aucun essai du stub local."));
+    disclosure_status.set_wrap(true);
+    disclosure_status.set_xalign(0.0);
+    layout.append(&disclosure_status);
+    let disclosure_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let disclosure_success = gtk::Button::with_label("Examiner un essai local — réussite");
+    let disclosure_failure = gtk::Button::with_label("Examiner un essai local — échec");
+    disclosure_buttons.append(&disclosure_success);
+    disclosure_buttons.append(&disclosure_failure);
+    layout.append(&disclosure_buttons);
     let scripted_status_label = gtk::Label::new(Some(
         "Aucun essai affiché. L’inspection ne révèle jamais un contenu en attente.",
     ));
@@ -510,6 +525,127 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
             *scripted_view.borrow_mut() = Some(view);
         }
         Err(error) => scripted_status_label.set_text(&scripted_error(error)),
+    }
+
+    let disclosure_paths = scripted_paths.clone();
+    let disclosure_trial: Rc<RefCell<Option<StubTrial>>> = Rc::new(RefCell::new(None));
+    let disclosure_review = Rc::new(RefCell::new(None));
+
+    for (button, outcome) in [
+        (disclosure_success, StubOutcome::Success),
+        (disclosure_failure, StubOutcome::Failure),
+    ] {
+        let window = window.clone();
+        let paths = disclosure_paths.clone();
+        let trial_state = disclosure_trial.clone();
+        let review_state = disclosure_review.clone();
+        let status = disclosure_status.clone();
+        button.connect_clicked(move |_| {
+            let mut trial = StubTrial::new(paths.clone(), outcome);
+            let review = match trial.review() {
+                Ok(review) => review,
+                Err(error) => {
+                    status.set_text(&format!("Essai local indisponible : {error}. Aucun appel effectué."));
+                    return;
+                }
+            };
+            let terms = review.terms();
+            let terms_text = format!(
+                "Fournisseur exact : {}\nFinalité exacte : {}\nTexte exact : {}\n\nAucune note ni aucun historique ne seront lus ou transmis. Cet essai appelle uniquement le stub local.",
+                terms.provider, terms.purpose, terms.text
+            );
+            *trial_state.borrow_mut() = Some(trial);
+            *review_state.borrow_mut() = Some(review);
+            let dialog = gtk::Dialog::builder()
+                .title("Examiner les termes de l’essai local COM-07")
+                .transient_for(&window)
+                .modal(true)
+                .destroy_with_parent(true)
+                .default_width(520)
+                .build();
+            let terms_label = gtk::Label::new(Some(&terms_text));
+            terms_label.set_wrap(true);
+            terms_label.set_xalign(0.0);
+            dialog.content_area().append(&terms_label);
+            dialog.add_button("Annuler", gtk::ResponseType::Cancel);
+            dialog.add_button(
+                "Approuver cet essai et appeler le stub local une fois",
+                gtk::ResponseType::Accept,
+            );
+            dialog.set_default_response(gtk::ResponseType::Cancel);
+            let responded = Rc::new(std::cell::Cell::new(false));
+            dialog.connect_close_request({
+                let trial_state = trial_state.clone();
+                let review_state = review_state.clone();
+                let status = status.clone();
+                let responded = responded.clone();
+                move |_| {
+                    if !responded.get() {
+                        review_state.borrow_mut().take();
+                        if let Some(mut trial) = trial_state.borrow_mut().take() {
+                            trial.cancel();
+                        }
+                        status.set_text("Essai local annulé ; aucune requête enregistrée.");
+                    }
+                    gtk::glib::Propagation::Proceed
+                }
+            });
+            let response_trial_state = trial_state.clone();
+            let response_review_state = review_state.clone();
+            let response_status = status.clone();
+            dialog.connect_response(move |dialog, response| {
+                responded.set(true);
+                let displayed_review = response_review_state.borrow_mut().take();
+                if response == gtk::ResponseType::Accept {
+                    let result = {
+                        let mut trial_slot = response_trial_state.borrow_mut();
+                        match (trial_slot.as_mut(), displayed_review) {
+                            (Some(trial), Some(review)) => trial
+                                .confirm(review)
+                                .and_then(|confirmed| trial.send_once(confirmed)),
+                            _ => Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                        }
+                    };
+                    let receipt = match result {
+                        Ok(receipt) => Some(receipt.request),
+                        Err(error) => {
+                            let message = error.to_string();
+                            let requests = response_trial_state
+                                .borrow()
+                                .as_ref()
+                                .map_or_else(Vec::new, StubTrial::snapshot);
+                            let recorded_text = requests
+                                .last()
+                                .map_or("aucune requête enregistrée".to_owned(), |request| {
+                                    format!("texte enregistré : {}", request.text)
+                                });
+                            response_status.set_text(&format!(
+                                "Appel du stub local terminé en erreur : {message}. Tentatives enregistrées en mémoire : {} ; {recorded_text}.",
+                                requests.len()
+                            ));
+                            None
+                        }
+                    };
+                    if let Some(request) = receipt {
+                        let requests = response_trial_state
+                            .borrow()
+                            .as_ref()
+                            .map_or_else(Vec::new, StubTrial::snapshot);
+                        response_status.set_text(&format!(
+                            "Stub local appelé une fois. Tentatives enregistrées en mémoire : {}. Texte enregistré : {}",
+                            requests.len(), request.text
+                        ));
+                    }
+                } else {
+                    if let Some(mut trial) = response_trial_state.borrow_mut().take() {
+                        trial.cancel();
+                    }
+                    response_status.set_text("Essai local annulé ; aucune requête enregistrée.");
+                }
+                dialog.close();
+            });
+            dialog.present();
+        });
     }
 
     let state = Rc::new(RefCell::new(initial_thread));
