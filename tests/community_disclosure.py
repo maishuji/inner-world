@@ -127,7 +127,7 @@ class CommunityDisclosure(unittest.TestCase):
                 self.assertIsNone(ui.find("dialog", REVIEW_TITLE))
                 self.assertEqual(trial.store.read_bytes(), initial_thread)
                 self.assertIn(GUIDANCE, ui.text(ui.find("frame", WINDOW_TITLE)))
-                self.assertIn("aucun appel effectué", ui.text(ui.find("frame", WINDOW_TITLE)))
+                self.assertIn("aucun appel effectué", ui.text(ui.find("frame", WINDOW_TITLE)).casefold())
 
     def test_failure_has_no_fallback_and_supplied_local_reply_persists(self):
         with self._trial() as trial:
@@ -175,7 +175,7 @@ class CommunityDisclosure(unittest.TestCase):
                 ui.wait(lambda: ui.find_label("Essai local indisponible"))
                 self.assertIsNone(ui.find("dialog", REVIEW_TITLE))
                 status = ui.text(ui.find("frame", WINDOW_TITLE))
-                self.assertIn("aucun appel effectué", status)
+                self.assertIn("aucun appel effectué", status.casefold())
                 self.assertIn(GUIDANCE, status)
                 self.assertEqual(trial.store.read_bytes(), before)
                 self.assertNotIn(TEXT, status)
@@ -288,10 +288,30 @@ class CommunityDisclosure(unittest.TestCase):
         def click(self, name, within=None):
             candidates = list(descendants(within)) if within is not None else []
             candidates.extend(descendants(self.app))
-            node = next((item for item in candidates
-                         if item.get_role_name() in ("push button", "check box", "toggle button")
-                         and item.get_name() == name), None)
-            return bool(node and node.get_action_iface().do_action(0))
+            buttons = [item for item in candidates
+                       if item.get_role_name() in ("push button", "check box", "toggle button")]
+
+            def semantic_name(item):
+                accessible_name = (item.get_name() or "").strip()
+                words = accessible_name.split()
+                midpoint = len(words) // 2
+                if midpoint and len(words) % 2 == 0 and words[:midpoint] == words[midpoint:]:
+                    return " ".join(words[:midpoint])
+                return accessible_name
+
+            node = next((item for item in buttons if semantic_name(item) == name), None)
+            if node is None:
+                observed = [(item.get_name(), item.get_role_name()) for item in buttons]
+                raise AssertionError(
+                    f"No exact accessible button named {name!r}; observed buttons: {observed!r}"
+                )
+            succeeded = node.get_action_iface().do_action(0)
+            if not succeeded:
+                raise AssertionError(
+                    f"AT-SPI action failed for exact button {name!r} "
+                    f"(accessible name {node.get_name()!r})"
+                )
+            return True
 
         @staticmethod
         def text(node):

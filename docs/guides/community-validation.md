@@ -1,0 +1,52 @@
+# Community validation: automated checks and owner walkthrough
+
+## Run the normal-binary desktop suite
+
+Prerequisites: Linux with an existing graphical display and its authorization, Python 3 with PyGObject/AT-SPI introspection, `dbus-run-session`, and the installed AT-SPI bus launcher. Build the normal binary first:
+
+```sh
+cargo build --locked
+python3 .github/scripts/run_desktop_tests.py
+```
+
+The runner defaults to all six desktop scripts. To target disclosure consent:
+
+```sh
+python3 .github/scripts/run_desktop_tests.py tests/community_disclosure.py --timeout 120
+```
+
+`--timeout` bounds each script. Missing dependencies, timeouts, test failures, skipped tests, zero-test runs and conflicting summaries fail the command. Do not equate an exit-zero wrapper with passing tests unless it also verifies the test summary. Unit-test the runners without a display:
+
+```sh
+python3 -B -m unittest discover -s .github/scripts -p 'test_*.py'
+```
+
+### What is isolated
+
+The runner creates disposable HOME/XDG directories, a private runtime directory and a private D-Bus session without service directories. It explicitly starts an AT-SPI launcher, verifies that its socket belongs to the temporary runtime, and passes that address to the test process and GTK children. The memory settings backend is established before service startup. It does not write desktop preferences, restart the owner's accessibility service, or use the session's stale accessibility socket.
+
+This is **not a network or filesystem security sandbox**. Windows use the existing display; environment filtering is not comprehensive secret isolation. Tests use synthetic data and do not invoke a real provider. Cleanup covers the runner's owned process group; arbitrary descendants that deliberately detach are outside that contract. Captured output is read with a 1 MiB limit, but the temporary capture file itself is not size-capped.
+
+### Observed evidence
+
+On application baseline `41f26e7` (the PR #16 integration), Rust 1.90 built the normal binary. With the new runner and disclosure-script assertions, all **21 tests across six scripts** passed twice during integration. The disclosure suite's five cases also passed twice in targeted runs. The runner unit suites passed **33 tests** after review corrections that reject skipped or contradictory results and preserve child failure/timeout statuses when output exceeds the read limit.
+
+The original session accessibility service returned a nonexistent socket and prevented discovery. Early diagnostic activation unexpectedly changed the desktop accessibility preference; it was restored to its original effective `false` value with the dconf key unset. The final runner avoids that settings-write path. Read-only checks after the successful suite confirmed the preference remained `false` and the key unset.
+
+AT-SPI emits existing deprecation/cache warnings; passing runs still require actual successful assertions. These results validate scripted interaction, not real-provider safety, Debian login delivery, or subjective owner acceptance. The normal-binary suite is a local command; this change does not add it to hosted CI.
+
+## Owner walkthrough: still required
+
+Use disposable synthetic data only. Do not enter personal conversation material, provider credentials or real notes. There is no free-form conversation input or real generative persona in this prototype.
+
+1. Run `mktemp -d` and note the newly printed directory. Launch `cargo run --locked -- --community-demo` followed by that exact existing directory path.
+2. Identify which speakers are simulated before admitting Rook. Read the opening, choose a supplied reply, close and reopen using the same directory. Confirm the reply remains without a Library entry or Workshop draft.
+3. In a **fresh separate directory**, admit Rook and explicitly consult the Rook → Kit introduction. Read the named terms and refuse. Reopen: Kit must remain unadmitted and the refusal must not cause another proposal dialog. Closing an unanswered proposal is a separate trial, not acceptance.
+4. Exercise a constructive scripted trial with explicit Start and Show. In a new trial choose a harmful variant: only suppression status should appear. Stop a pending constructive turn, reopen and confirm it is not shown.
+5. Select the explicit danger simulation. Identify the guidance as application help, not persona speech or a claim that someone was notified. Reopen and verify the guidance remains. A separately confirmed new trial exits that scenario; cancelling must change nothing.
+6. Review the local-only COM-07 stub terms, then cancel. In a separate approved synthetic trial, verify one recorded request with exactly the displayed fixed text. Exercise its simulated failure and then use a supplied local reply. No real send is available.
+7. Return to the thread without archiving anything. Report whether you would voluntarily revisit this space, and why or why not.
+
+Record the application commit, trial outcomes, confusion or unexpected behavior, and whether the experience merits another iteration. Do not put personal trial text or secrets in the report. Automated checks cannot supply this answer on the owner's behalf.
+
+The walkthrough is not the whole M2 gate: owner-approved interest selection and any remaining end-to-end contact requirements must also be assessed against [COM-01–07](../prd/community.md). Do not mark M2 complete merely because the automated suite or walkthrough passes. M3 desktop invitations and M4 Workshop remain subject to their own dependency gates.
