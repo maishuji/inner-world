@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::time::SystemTime;
 
 pub mod actions;
+pub mod disclosure;
 pub mod introductions;
 pub mod permissions;
 pub mod queue;
