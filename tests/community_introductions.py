@@ -105,10 +105,10 @@ class CommunityIntroductions(unittest.TestCase):
                 self.assertNotIn("persona:synthetic-02", json.loads(policy.read_text())["personas"])
                 self.assertEqual(store.read_bytes(), thread_before)
 
-    def test_accept_admits_kit_only_after_yes_without_thread_creation(self):
-        with self._trial() as (_, demo, policy, store, env):
+    def test_accept_admits_kit_while_daily_rituals_are_off_without_thread_creation(self):
+        with self._trial(daily_rituals=False) as (_, demo, policy, store, env):
             with self._running(demo, env) as ui:
-                thread_before = store.read_bytes()
+                self.assertFalse(store.exists(), "daily-rituals-off startup must not create a thread")
                 self.assertTrue(ui.click(CONSULT))
                 dialog = ui.wait(lambda: ui.find("dialog", "Introduction simulée — Rook présente Kit"))
                 self.assertNotIn("persona:synthetic-02", json.loads(policy.read_text())["personas"])
@@ -120,8 +120,9 @@ class CommunityIntroductions(unittest.TestCase):
                     "nickname": "Kit", "admitted": True, "may_post": True,
                     "may_interrupt": False, "block": "none",
                 })
-                self.assertEqual(store.read_bytes(), thread_before, "accepting an introduction must not alter the thread")
-                self.assertEqual({path.name for path in demo.iterdir()}, {POLICY_NAME, STORE_NAME})
+                self.assertFalse(accepted["shared_interests"]["daily_rituals"])
+                self.assertFalse(store.exists(), "accepting an introduction while off must not create a thread")
+                self.assertEqual({path.name for path in demo.iterdir()}, {POLICY_NAME})
 
     def test_stale_displayed_intent_cannot_admit_kit(self):
         with self._trial() as (_, demo, policy, store, env):
@@ -145,7 +146,7 @@ class CommunityIntroductions(unittest.TestCase):
                 self.assertEqual({path.name for path in demo.iterdir()}, {POLICY_NAME, STORE_NAME})
 
     @staticmethod
-    def _trial():
+    def _trial(daily_rituals=True):
         class Trial:
             def __enter__(self):
                 self.temporary = tempfile.TemporaryDirectory(prefix="carnet-community-intro-")
@@ -157,7 +158,8 @@ class CommunityIntroductions(unittest.TestCase):
                     directory.mkdir()
                 policy = demo / POLICY_NAME
                 policy.write_text(json.dumps({
-                    "version": 3,
+                    "version": 4,
+                    "shared_interests": {"daily_rituals": daily_rituals},
                     "personas": {
                         "persona:synthetic-01": {
                             "nickname": "Rook", "admitted": True, "may_post": True,

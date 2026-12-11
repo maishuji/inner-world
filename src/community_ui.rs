@@ -986,7 +986,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                 Err(error) => {
                     refresh();
                     reload_scripted_projection(&scripted_reload);
-                    status.set_text(&format!("Autorisation non modifiée : {error}. L’état a été rechargé ; réessayez explicitement si vous le souhaitez."));
+                    status.set_text(&format!("Impossible de confirmer l’autorisation : {error}. Une sauvegarde peut avoir pris effet. Vérifiez l’état rechargé avant de réessayer explicitement."));
                 }
             }
         });

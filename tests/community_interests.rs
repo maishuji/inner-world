@@ -277,6 +277,26 @@ fn legacy_policies_load_off_without_rewriting_and_next_save_preserves_all_other_
 }
 
 #[test]
+fn interest_only_revocation_denies_confirmed_disclosure_without_changing_content() {
+    let (_dir, p) = setup();
+    approve(&p, true);
+    actions::open(&p.policy, &p.thread, UNIX_EPOCH).unwrap();
+    let thread_bytes = fs::read(&p.thread).unwrap();
+    assert!(!p.scenario.exists());
+    let mut recorder = StubTrial::new(p.clone(), StubOutcome::Success);
+    let review = recorder.review().unwrap();
+    let confirmed = recorder.confirm(review).unwrap();
+    approve(&p, false);
+    denied(recorder.send_once(confirmed));
+    assert!(recorder.snapshot().is_empty());
+    assert_eq!(fs::read(&p.thread).unwrap(), thread_bytes);
+    assert!(!p.scenario.exists());
+    approve(&p, true);
+    denied(recorder.review());
+    assert!(recorder.snapshot().is_empty());
+}
+
+#[test]
 fn revocation_gates_scenario_restart_and_disclosure_before_recording_but_not_safety() {
     let (_dir, p) = setup();
     approve(&p, true);
