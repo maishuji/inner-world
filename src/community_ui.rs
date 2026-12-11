@@ -1,5 +1,5 @@
 use carnet_echo::community::{
-    actions,
+    actions::{self, ContactControl, ContactControlsView, SyntheticNickname},
     disclosure::{StubOutcome, StubTrial},
     introductions::{
         self, IntroductionDecision, IntroductionIntent, IntroductionState, IntroductionView,
@@ -140,6 +140,38 @@ fn error_text(error: std::io::Error) -> String {
 
 fn policy_error(error: std::io::Error) -> String {
     format!("Impossible de charger ou mettre à jour la politique ({error}). Le fil reste fermé ; réessayez après vérification du fichier et de son accès.")
+}
+
+fn contact_controls_summary(view: &ContactControlsView) -> String {
+    let Some(policy) = view.policy() else {
+        return format!(
+            "Persona stable : {}. Aucun réglage disponible.",
+            view.persona_id()
+        );
+    };
+    let posting = if policy.may_post {
+        "autorisée"
+    } else {
+        "désactivée"
+    };
+    let interruption = if policy.may_interrupt {
+        "autorisée"
+    } else {
+        "désactivée"
+    };
+    let block = match policy.block {
+        PersonaBlock::None => "aucun blocage".to_owned(),
+        PersonaBlock::Indefinitely => "blocage indéfini".to_owned(),
+        PersonaBlock::Until(deadline) => format!(
+            "bloquée jusqu’au {} (UTC)",
+            chrono::DateTime::<chrono::Utc>::from(deadline).to_rfc3339()
+        ),
+    };
+    format!(
+        "Persona stable : {}\nNom affiché : {}\nPublication : {posting}\nInterruption : {interruption}\nBlocage : {block}",
+        view.persona_id(),
+        policy.nickname
+    )
 }
 
 fn allowed(policy: &Policy) -> bool {
@@ -555,6 +587,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
     layout.append(&admission_notice);
     let admit = gtk::Button::with_label("Admettre la persona simulée");
     let block = gtk::Button::with_label("Bloquer la persona");
+    let contact_controls = gtk::Button::with_label("Réglages de la persona");
     let retry = gtk::Button::with_label("Réessayer de charger la politique");
     let discard = gtk::Button::with_label("Supprimer le fil de démonstration et recommencer");
     let stop = gtk::Button::with_label("Arrêter");
@@ -564,7 +597,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
     introduction_status_label.set_xalign(0.0);
     layout.append(&introduction_status_label);
     layout.append(&consult);
-    for button in [&admit, &block, &retry, &discard, &stop] {
+    for button in [&admit, &block, &contact_controls, &retry, &discard, &stop] {
         layout.append(button);
     }
     window.set_child(Some(&layout));
@@ -737,6 +770,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let replies = replies.clone();
         let admit = admit.clone();
         let block = block.clone();
+        let contact_controls = contact_controls.clone();
         let discard = discard.clone();
         let interest = interest.clone();
         let interest_status_label = interest_status_label.clone();
@@ -798,6 +832,8 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                     status.set_text(&policy_error(error));
                     admit.set_sensitive(false);
                     block.set_sensitive(false);
+                    contact_controls.set_sensitive(false);
+                    contact_controls.set_visible(false);
                     discard.set_sensitive(false);
                 }
                 (Some(ritual_enabled), Ok(policy)) => {
@@ -848,6 +884,8 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                         "Bloquer la persona"
                     });
                     block.set_sensitive(current.as_ref().is_some_and(|p| p.admitted));
+                    contact_controls.set_visible(current.as_ref().is_some_and(|p| p.admitted));
+                    contact_controls.set_sensitive(current.as_ref().is_some_and(|p| p.admitted));
                     discard.set_sensitive(permitted && state.borrow().is_some());
                 }
                 (None, Ok(_)) => {
@@ -867,6 +905,8 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                     );
                     admit.set_sensitive(false);
                     block.set_sensitive(false);
+                    contact_controls.set_sensitive(false);
+                    contact_controls.set_visible(false);
                     discard.set_sensitive(false);
                 }
             }
@@ -1027,6 +1067,121 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                     status.set_text(&policy_error(error));
                 }
             }
+        });
+    }
+    {
+        let policy_path = policy_path.clone();
+        let window = window.clone();
+        let main_refresh = refresh.clone();
+        let scripted_reload = scripted_reload.clone();
+        let main_status = status.clone();
+        contact_controls.connect_clicked(move |_| {
+            let displayed = match actions::inspect_contact_controls(&policy_path) {
+                Ok(view) => view,
+                Err(error) => {
+                    main_refresh();
+                    reload_scripted_projection(&scripted_reload);
+                    main_status.set_text(&format!(
+                        "Impossible d’afficher les réglages : {error}. Rechargez puis rouvrez explicitement les réglages."
+                    ));
+                    return;
+                }
+            };
+            if displayed.policy().is_none_or(|policy| !policy.admitted) {
+                main_refresh();
+                main_status.set_text("Rook n’est pas admise ; les réglages de contact restent indisponibles.");
+                return;
+            }
+            let dialog = gtk::Dialog::builder()
+                .title("Réglages de la persona simulée")
+                .transient_for(&window)
+                .modal(true)
+                .destroy_with_parent(true)
+                .default_width(520)
+                .build();
+            let initial_summary = contact_controls_summary(&displayed);
+            let view = Rc::new(RefCell::new(Some(displayed)));
+            let summary = gtk::Label::new(Some(&initial_summary));
+            summary.set_wrap(true);
+            summary.set_xalign(0.0);
+            let result_label = gtk::Label::new(Some(
+                "Chaque réglage est une action distincte. Ces réglages ne changent ni l’intérêt ni l’admission.",
+            ));
+            result_label.set_wrap(true);
+            result_label.set_xalign(0.0);
+            dialog.content_area().append(&summary);
+            dialog.content_area().append(&result_label);
+            let actions_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            let choices = [
+                ("Nom affiché : Rook", ContactControl::SetNickname(SyntheticNickname::Rook)),
+                ("Nom affiché : Rowan", ContactControl::SetNickname(SyntheticNickname::Rowan)),
+                ("Autoriser la publication", ContactControl::SetPosting(true)),
+                ("Désactiver la publication", ContactControl::SetPosting(false)),
+                ("Autoriser l’interruption", ContactControl::SetInterruption(true)),
+                ("Désactiver l’interruption", ContactControl::SetInterruption(false)),
+                ("Bloquer pendant 15 minutes", ContactControl::BlockFor15Minutes),
+                ("Bloquer indéfiniment", ContactControl::BlockIndefinitely),
+                ("Débloquer la persona", ContactControl::Unblock),
+            ];
+            for (label, command) in choices {
+                let button = gtk::Button::with_label(label);
+                let policy_path = policy_path.clone();
+                let view = view.clone();
+                let summary = summary.clone();
+                let result_label = result_label.clone();
+                let refresh = main_refresh.clone();
+                let scripted_reload = scripted_reload.clone();
+                button.connect_clicked(move |_| {
+                    let Some(displayed) = view.borrow_mut().take() else {
+                        result_label.set_text("Aucun état affiché. Fermez puis rouvrez les réglages avant une nouvelle action.");
+                        return;
+                    };
+                    match actions::apply_contact_control(
+                        &policy_path,
+                        &displayed,
+                        command,
+                        SystemTime::now(),
+                    ) {
+                        Ok(updated) => {
+                            let message = contact_controls_summary(&updated);
+                            *view.borrow_mut() = Some(updated);
+                            summary.set_text(&message);
+                            result_label.set_text("Réglage enregistré. Choisissez explicitement une autre action si nécessaire.");
+                            refresh();
+                            reload_scripted_projection(&scripted_reload);
+                        }
+                        Err(error) => {
+                            let refreshed = actions::inspect_contact_controls(&policy_path);
+                            match refreshed {
+                                Ok(updated) => {
+                                    let message = contact_controls_summary(&updated);
+                                    *view.borrow_mut() = Some(updated);
+                                    summary.set_text(&message);
+                                    result_label.set_text(&format!(
+                                        "Action non confirmée ({error}). Une sauvegarde peut avoir pris effet ; l’état affiché a été rechargé. Examinez-le puis cliquez explicitement pour réessayer."
+                                    ));
+                                }
+                                Err(refresh_error) => {
+                                    *view.borrow_mut() = None;
+                                    summary.set_text("État des réglages indisponible ; aucune action ne peut être confirmée.");
+                                    result_label.set_text(&format!(
+                                        "Action non confirmée ({error}) ; actualisation impossible ({refresh_error}). Fermez et rouvrez les réglages explicitement."
+                                    ));
+                                }
+                            }
+                            refresh();
+                            reload_scripted_projection(&scripted_reload);
+                        }
+                    }
+                });
+                actions_box.append(&button);
+            }
+            dialog.content_area().append(&actions_box);
+            dialog.add_button("Fermer", gtk::ResponseType::Close);
+            dialog.set_default_response(gtk::ResponseType::Close);
+
+            dialog.connect_response(|dialog, _| dialog.close());
+            dialog.present();
         });
     }
     {
@@ -1599,6 +1754,26 @@ mod tests {
         policy.set("unrelated", settings.clone());
         policy.save().unwrap();
         settings
+    }
+
+    #[test]
+    fn contact_settings_summary_exposes_stable_identity_and_current_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(POLICY_NAME);
+        let mut settings = seeded(&path, PersonaBlock::Indefinitely);
+        settings.admitted = true;
+        let mut policy = Policy::load(&path).unwrap();
+        policy.set(PERSONA_ID, settings);
+        policy.save().unwrap();
+
+        let displayed = actions::inspect_contact_controls(&path).unwrap();
+        let summary = contact_controls_summary(&displayed);
+
+        assert!(summary.contains(PERSONA_ID));
+        assert!(summary.contains("Nom affiché : Custom"));
+        assert!(summary.contains("Publication : désactivée"));
+        assert!(summary.contains("Interruption : autorisée"));
+        assert!(summary.contains("Blocage : blocage indéfini"));
     }
 
     #[test]
