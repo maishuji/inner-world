@@ -1,4 +1,4 @@
-//! Atomic admission boundary for the fixed synthetic fixture only.
+//! Atomic admission and owner controls for the fixed synthetic fixture only.
 //! Callers must explicitly select an existing, caller-owned directory containing
 //! distinct regular policy/thread files (a missing file is allowed). Symlinks and
 //! cross-directory targets are rejected. No directory is created by actions.
@@ -14,11 +14,15 @@
 
 use super::storage::DirectoryLock;
 use super::{
-    permissions::{PersonaBlock, Policy, SharedInterest},
+    permissions::{PersonaBlock, PersonaPolicy, Policy, SharedInterest},
     thread::{self, SuppliedReply, Thread, ThreadError},
     ContactBlocks,
 };
-use std::{io, path::Path, time::SystemTime};
+use std::{
+    fmt, io,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 /// Opaque exact policy snapshot and the approval value displayed to the owner.
 /// Obtain afresh at startup; never synthesize an implicit approval.
@@ -152,9 +156,133 @@ fn reset_with_replacement(
     })
 }
 
+/// Fixed display names for the synthetic contact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyntheticNickname {
+    /// The original display name.
+    Rook,
+    /// The alternate display name.
+    Rowan,
+}
+
+/// Explicit owner-selected targets for Rook's contact settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContactControl {
+    /// Select a fixed display name.
+    SetNickname(SyntheticNickname),
+    /// Grant or revoke posting independently of interruption.
+    SetPosting(bool),
+    /// Grant or revoke interruption independently of posting.
+    SetInterruption(bool),
+    /// Block until fifteen minutes after the supplied action time.
+    BlockFor15Minutes,
+    /// Block without an expiry.
+    BlockIndefinitely,
+    /// Clear the block without restoring suppressed items.
+    Unblock,
+}
+
+/// Rook's displayed policy and an opaque exact snapshot of its source.
+pub struct ContactControlsView {
+    path: PathBuf,
+    snapshot: Option<Vec<u8>>,
+    policy: Option<PersonaPolicy>,
+}
+
+impl fmt::Debug for ContactControlsView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContactControlsView")
+            .field("policy", &self.policy)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ContactControlsView {
+    /// Stable synthetic identity, independent of the nickname.
+    pub fn persona_id(&self) -> &'static str {
+        thread::PERSONA_ID
+    }
+
+    /// Current stored settings, if the policy contains this persona.
+    pub fn policy(&self) -> Option<&PersonaPolicy> {
+        self.policy.as_ref()
+    }
+}
+
+/// Inspect the fixed synthetic contact without creating state.
+pub fn inspect_contact_controls(policy_path: &Path) -> io::Result<ContactControlsView> {
+    let guard = DirectoryLock::acquire(policy_path)?;
+    let policy = Policy::load_locked(policy_path, &guard)?;
+    Ok(contact_controls_view(policy_path, policy))
+}
+
+fn contact_controls_view(path: &Path, mut policy: Policy) -> ContactControlsView {
+    ContactControlsView {
+        path: path.to_owned(),
+        snapshot: policy.snapshot.take(),
+        policy: policy.get(thread::PERSONA_ID).cloned(),
+    }
+}
+
+/// Save an explicit target only if the displayed path and exact policy bytes still match.
+/// Stale intent returns `WouldBlock`; an absent or unadmitted contact returns
+/// `PermissionDenied`. This does not admit a persona or change thread history.
+pub fn apply_contact_control(
+    policy_path: &Path,
+    displayed: &ContactControlsView,
+    control: ContactControl,
+    at: SystemTime,
+) -> io::Result<ContactControlsView> {
+    let guard = DirectoryLock::acquire(policy_path)?;
+    let mut policy = Policy::load_locked(policy_path, &guard)?;
+    if displayed.path != policy_path || displayed.snapshot != policy.snapshot {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    let id = thread::PERSONA_ID;
+    let mut settings = policy
+        .get(id)
+        .filter(|settings| settings.admitted)
+        .cloned()
+        .ok_or(io::ErrorKind::PermissionDenied)?;
+    match control {
+        ContactControl::SetNickname(nickname) => {
+            settings.nickname = match nickname {
+                SyntheticNickname::Rook => "Rook",
+                SyntheticNickname::Rowan => "Rowan",
+            }
+            .into();
+        }
+        ContactControl::SetPosting(enabled) => settings.may_post = enabled,
+        ContactControl::SetInterruption(enabled) => settings.may_interrupt = enabled,
+        ContactControl::BlockFor15Minutes => {
+            let deadline = at
+                .checked_add(Duration::from_secs(15 * 60))
+                .filter(|deadline| *deadline >= UNIX_EPOCH)
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            settings.block = PersonaBlock::Until(deadline);
+        }
+        ContactControl::BlockIndefinitely => settings.block = PersonaBlock::Indefinitely,
+        ContactControl::Unblock => settings.block = PersonaBlock::None,
+    }
+    match control {
+        ContactControl::SetNickname(_)
+        | ContactControl::SetPosting(_)
+        | ContactControl::SetInterruption(_) => policy.update_contact_preferences(
+            id,
+            settings.nickname,
+            settings.may_post,
+            settings.may_interrupt,
+        )?,
+        ContactControl::BlockFor15Minutes
+        | ContactControl::BlockIndefinitely
+        | ContactControl::Unblock => policy.set(id, settings),
+    }
+    policy.save_locked(&guard)?;
+    Ok(contact_controls_view(policy_path, policy))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::permissions::PersonaPolicy;
     use super::*;
     use std::{
         fs,

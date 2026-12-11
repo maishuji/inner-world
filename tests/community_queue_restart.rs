@@ -1,4 +1,6 @@
 use carnet_echo::community::{
+    actions::{apply_contact_control, inspect_contact_controls, ContactControl},
+    introductions::ROOK_ID,
     permissions::{PersonaBlock, PersonaPolicy, Policy},
     queue::{self, ContactRight, SyntheticContact, TakenSyntheticContact},
 };
@@ -27,10 +29,11 @@ fn community_queue_restart_child() {
     };
     match phase.as_str() {
         "suppress" => {
-            let mut policy = Policy::load(&store).expect("load queue policy");
-            policy.set("a", persona(PersonaBlock::Indefinitely));
-            policy.set("a", persona(PersonaBlock::None));
-            policy.save().expect("save block and unblock snapshot");
+            let view = inspect_contact_controls(&store).unwrap();
+            let blocked =
+                apply_contact_control(&store, &view, ContactControl::BlockIndefinitely, UNIX_EPOCH)
+                    .unwrap();
+            apply_contact_control(&store, &blocked, ContactControl::Unblock, UNIX_EPOCH).unwrap();
         }
         "drain-survivor" => {
             let taken = queue::drain(&store, UNIX_EPOCH).expect("drain queue");
@@ -45,13 +48,16 @@ fn community_queue_restart_child() {
             let deadline = expiry();
             let id = queue::enqueue(
                 &store,
-                SyntheticContact::Direct { sender: "a".into() },
+                SyntheticContact::Direct {
+                    sender: ROOK_ID.into(),
+                },
                 ContactRight::Post,
                 deadline,
             )
             .expect("enqueue new contact at exact expiry");
+            assert_eq!(id, 5);
             let taken = queue::drain(&store, deadline).expect("drain at exact expiry");
-            assert_eq!(taken, [contact(id, "a")]);
+            assert_eq!(taken, [contact(id, ROOK_ID)]);
         }
         other => panic!("unknown child phase: {other}"),
     }
@@ -66,23 +72,28 @@ fn saved_unblock_does_not_replay_suppressed_contacts_across_restarts() {
         .expect("canonical temp root");
     let store = root.join("policy.json");
     let mut policy = Policy::load(&store).expect("create synthetic queue policy");
-    for id in ["a", "b", "relay", "introduced"] {
+    for id in [ROOK_ID, "b", "relay", "introduced"] {
         policy.set(id, persona(PersonaBlock::None));
     }
     policy.save().expect("save synthetic policy");
 
-    enqueue(&store, SyntheticContact::Direct { sender: "a".into() });
+    enqueue(
+        &store,
+        SyntheticContact::Direct {
+            sender: ROOK_ID.into(),
+        },
+    );
     enqueue(
         &store,
         SyntheticContact::Relay {
-            sender: "a".into(),
+            sender: ROOK_ID.into(),
             via: "relay".into(),
         },
     );
     enqueue(
         &store,
         SyntheticContact::Introduction {
-            introducer: "a".into(),
+            introducer: ROOK_ID.into(),
             subject: "introduced".into(),
         },
     );
@@ -93,10 +104,24 @@ fn saved_unblock_does_not_replay_suppressed_contacts_across_restarts() {
 
     // Saving the timed block suppresses the old pending contact. A fresh
     // process at the exact exclusive deadline may enqueue and drain a new one.
-    enqueue(&store, SyntheticContact::Direct { sender: "a".into() });
-    let mut policy = Policy::load(&store).expect("load policy for timed block");
-    policy.set("a", persona(PersonaBlock::Until(expiry())));
-    policy.save().expect("save timed block");
+    enqueue(
+        &store,
+        SyntheticContact::Direct {
+            sender: ROOK_ID.into(),
+        },
+    );
+    let view = inspect_contact_controls(&store).unwrap();
+    let blocked = apply_contact_control(
+        &store,
+        &view,
+        ContactControl::BlockFor15Minutes,
+        block_start(),
+    )
+    .unwrap();
+    assert_eq!(
+        blocked.policy().unwrap().block,
+        PersonaBlock::Until(expiry())
+    );
     run_child(&root, &store, "timed-expiry");
     run_child(&root, &store, "drain-empty");
 }
@@ -127,7 +152,11 @@ fn contact(id: u64, sender: &str) -> TakenSyntheticContact {
 }
 
 fn expiry() -> SystemTime {
-    UNIX_EPOCH + Duration::from_secs(86_400)
+    block_start() + Duration::from_secs(900)
+}
+
+fn block_start() -> SystemTime {
+    UNIX_EPOCH + Duration::from_nanos(123)
 }
 
 struct ChildGuard(Child);
