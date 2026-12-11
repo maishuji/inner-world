@@ -154,6 +154,16 @@ fn change_interest(
     actions::set_daily_rituals_approval(policy_path, displayed, enabled)
 }
 
+type ScriptedReload = Rc<dyn Fn()>;
+type DeferredScriptedReload = Rc<RefCell<Option<ScriptedReload>>>;
+
+fn reload_scripted_projection(reload: &DeferredScriptedReload) {
+    let callback = reload.borrow().as_ref().cloned();
+    if let Some(callback) = callback {
+        callback();
+    }
+}
+
 fn interest_status(selection: Option<&actions::InterestSelection>) -> &'static str {
     match selection {
         Some(selection) if selection.enabled() => {
@@ -696,6 +706,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
     let state = Rc::new(RefCell::new(initial_thread));
     let settings = Rc::new(RefCell::new(initial_settings));
     let interest = Rc::new(RefCell::new(initial_interest));
+    let scripted_reload: DeferredScriptedReload = Rc::new(RefCell::new(None));
     let block_intent = Rc::new(std::cell::Cell::new(false));
     let displayed_intent: Rc<RefCell<Option<IntroductionIntent>>> = Rc::new(RefCell::new(None));
     let introduction_status_widget = introduction_status_label.clone();
@@ -958,17 +969,23 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let displayed = interest.clone();
         let status = interest_status_label.clone();
         let refresh = refresh.clone();
+        let scripted_reload = scripted_reload.clone();
         button.connect_clicked(move |_| {
             let selection = displayed.borrow_mut().take();
             let Some(selection) = selection else {
                 refresh();
+                reload_scripted_projection(&scripted_reload);
                 status.set_text("Politique indisponible : rechargez puis réessayez explicitement.");
                 return;
             };
             match change_interest(&policy_path, &selection, target) {
-                Ok(_) => refresh(),
+                Ok(_) => {
+                    refresh();
+                    reload_scripted_projection(&scripted_reload);
+                }
                 Err(error) => {
                     refresh();
+                    reload_scripted_projection(&scripted_reload);
                     status.set_text(&format!("Autorisation non modifiée : {error}. L’état a été rechargé ; réessayez explicitement si vous le souhaitez."));
                 }
             }
@@ -1142,6 +1159,8 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
             }
         }
     });
+    let scripted_reload_callback: ScriptedReload = reload_scripted.clone();
+    *scripted_reload.borrow_mut() = Some(scripted_reload_callback);
     {
         let paths = scripted_paths.clone();
         let current = scripted_view.clone();
@@ -1452,6 +1471,55 @@ mod tests {
         assert!(scripted_projection(&after_reset)
             .2
             .contains("contacted nobody"));
+    }
+
+    #[test]
+    fn interest_refresh_reloads_scripted_projection_without_mutating_its_sidecar() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = scripted_paths(
+            &directory.path().join(POLICY_NAME),
+            &directory.path().join(STORE_NAME),
+        );
+        admit_persona(&paths.policy).unwrap();
+        approve_daily_rituals(&paths.policy, true);
+        let idle = scripted::inspect(&paths, SystemTime::now()).unwrap();
+        let pending = scripted::apply(
+            &paths,
+            &idle.revision,
+            ScenarioCommand::Start(ScriptedReply::ConstructiveCritique),
+            SystemTime::now(),
+        )
+        .unwrap();
+        let displayed = scripted::apply(
+            &paths,
+            &pending.revision,
+            ScenarioCommand::ShowPending,
+            SystemTime::now(),
+        )
+        .unwrap();
+        assert_eq!(
+            scripted_projection(&displayed).1,
+            displayed.persona_text.unwrap()
+        );
+        let sidecar = fs::read(&paths.scenario).unwrap();
+        let current = Rc::new(RefCell::new(Some(displayed)));
+        let reload: Rc<dyn Fn()> = {
+            let paths = paths.clone();
+            let current = current.clone();
+            Rc::new(move || {
+                *current.borrow_mut() = scripted::inspect(&paths, SystemTime::now()).ok();
+            })
+        };
+        let deferred_reload = Rc::new(RefCell::new(Some(reload)));
+
+        approve_daily_rituals(&paths.policy, false);
+        reload_scripted_projection(&deferred_reload);
+
+        let refreshed = current.borrow();
+        let refreshed = refreshed.as_ref().unwrap();
+        assert_eq!(refreshed.status, ScenarioStatus::Displayed);
+        assert_eq!(scripted_projection(refreshed).1, "");
+        assert_eq!(fs::read(&paths.scenario).unwrap(), sidecar);
     }
 
     #[test]
