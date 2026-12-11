@@ -92,6 +92,36 @@ fn introduction_status(state: IntroductionState) -> &'static str {
     }
 }
 
+fn utc_deadline_text(deadline: SystemTime) -> String {
+    let (seconds, nanos) = match deadline.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => match i64::try_from(duration.as_secs()) {
+            Ok(seconds) => (seconds, duration.subsec_nanos()),
+            Err(_) => return "date UTC hors plage représentable".into(),
+        },
+        Err(error) => {
+            let duration = error.duration();
+            let Ok(seconds) = i64::try_from(duration.as_secs()) else {
+                return "date UTC hors plage représentable".into();
+            };
+            if duration.subsec_nanos() == 0 {
+                let Some(seconds) = seconds.checked_neg() else {
+                    return "date UTC hors plage représentable".into();
+                };
+                (seconds, 0)
+            } else {
+                let Some(seconds) = seconds.checked_neg().and_then(|value| value.checked_sub(1))
+                else {
+                    return "date UTC hors plage représentable".into();
+                };
+                (seconds, 1_000_000_000 - duration.subsec_nanos())
+            }
+        }
+    };
+    chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, nanos)
+        .map(|date| date.to_rfc3339())
+        .unwrap_or_else(|| "date UTC hors plage représentable".into())
+}
+
 fn introduction_terms(view: &IntroductionView) -> String {
     let kit = &view.subject;
     match &kit.policy {
@@ -102,7 +132,7 @@ fn introduction_terms(view: &IntroductionView) -> String {
             let block = match policy.block {
                 PersonaBlock::None => "aucun".to_owned(),
                 PersonaBlock::Indefinitely => "indéfini".to_owned(),
-                PersonaBlock::Until(deadline) => format!("jusqu’au {} (UTC)", chrono::DateTime::<chrono::Utc>::from(deadline).to_rfc3339()),
+                PersonaBlock::Until(deadline) => format!("jusqu’au {} (UTC)", utc_deadline_text(deadline)),
             };
             format!("En cas d’acceptation, seule l’admission de Kit change. Son nom affiché « {} », publication {post}, interruption {interrupt} et blocage {block} sont conservés. Aucune conversation n’est créée.", policy.nickname)
         }
@@ -162,10 +192,9 @@ fn contact_controls_summary(view: &ContactControlsView) -> String {
     let block = match policy.block {
         PersonaBlock::None => "aucun blocage".to_owned(),
         PersonaBlock::Indefinitely => "blocage indéfini".to_owned(),
-        PersonaBlock::Until(deadline) => format!(
-            "bloquée jusqu’au {} (UTC)",
-            chrono::DateTime::<chrono::Utc>::from(deadline).to_rfc3339()
-        ),
+        PersonaBlock::Until(deadline) => {
+            format!("bloquée jusqu’au {} (UTC)", utc_deadline_text(deadline))
+        }
     };
     format!(
         "Persona stable : {}\nNom affiché : {}\nPublication : {posting}\nInterruption : {interruption}\nBlocage : {block}",
@@ -229,24 +258,17 @@ fn admit_persona(policy_path: &Path) -> std::io::Result<()> {
     policy.save()
 }
 
-fn change_block(policy_path: &Path, displayed: PersonaBlock, unblock: bool) -> std::io::Result<()> {
-    let mut policy = Policy::load(policy_path)?;
-    let mut persona = policy
-        .get(PERSONA_ID)
-        .cloned()
-        .ok_or_else(|| std::io::Error::other("persona is not configured"))?;
-    if unblock && persona.block != displayed {
-        return Err(std::io::Error::other(
-            "Le blocage a changé ; rechargez avant de débloquer.",
-        ));
-    }
-    persona.block = if unblock {
-        PersonaBlock::None
+fn change_block(
+    policy_path: &Path,
+    displayed: &ContactControlsView,
+    unblock: bool,
+) -> std::io::Result<ContactControlsView> {
+    let command = if unblock {
+        ContactControl::Unblock
     } else {
-        PersonaBlock::Indefinitely
+        ContactControl::BlockIndefinitely
     };
-    policy.set(PERSONA_ID, persona);
-    policy.save()
+    actions::apply_contact_control(policy_path, displayed, command, SystemTime::now())
 }
 
 fn actively_blocked(block: PersonaBlock, at: SystemTime) -> bool {
@@ -361,7 +383,7 @@ fn display_thread(
         persona.set_text(&format!(
             "{} Blocage jusqu’à {} (UTC).",
             persona.text(),
-            chrono::DateTime::<chrono::Utc>::from(deadline).to_rfc3339()
+            utc_deadline_text(deadline)
         ));
     }
     if blocked {
@@ -738,6 +760,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
 
     let state = Rc::new(RefCell::new(initial_thread));
     let settings = Rc::new(RefCell::new(initial_settings));
+    let displayed_controls = Rc::new(RefCell::new(None::<ContactControlsView>));
     let interest = Rc::new(RefCell::new(initial_interest));
     let scripted_reload: DeferredScriptedReload = Rc::new(RefCell::new(None));
     let block_intent = Rc::new(std::cell::Cell::new(false));
@@ -763,6 +786,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let block_intent = block_intent.clone();
         let state = state.clone();
         let settings = settings.clone();
+        let displayed_controls = displayed_controls.clone();
         let persona = persona.clone();
         let opening = opening.clone();
         let reply_label = reply_label.clone();
@@ -816,6 +840,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
             match (ritual_enabled, Policy::load(&policy_path)) {
                 (_, Err(error)) => {
                     *settings.borrow_mut() = None;
+                    *displayed_controls.borrow_mut() = None;
                     *state.borrow_mut() = None;
                     display_thread(
                         None,
@@ -837,7 +862,12 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                     discard.set_sensitive(false);
                 }
                 (Some(ritual_enabled), Ok(policy)) => {
-                    let current = policy.get(PERSONA_ID).cloned();
+                    let controls_view = actions::inspect_contact_controls(&policy_path).ok();
+                    let current = controls_view
+                        .as_ref()
+                        .and_then(|view| view.policy().cloned())
+                        .or_else(|| policy.get(PERSONA_ID).cloned());
+                    *displayed_controls.borrow_mut() = controls_view;
                     let permitted = ritual_enabled && allowed(&policy);
                     let blocked = current
                         .as_ref()
@@ -883,13 +913,20 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                     } else {
                         "Bloquer la persona"
                     });
-                    block.set_sensitive(current.as_ref().is_some_and(|p| p.admitted));
+                    block.set_sensitive(
+                        displayed_controls
+                            .borrow()
+                            .as_ref()
+                            .and_then(|view| view.policy())
+                            .is_some_and(|p| p.admitted),
+                    );
                     contact_controls.set_visible(current.as_ref().is_some_and(|p| p.admitted));
                     contact_controls.set_sensitive(current.as_ref().is_some_and(|p| p.admitted));
                     discard.set_sensitive(permitted && state.borrow().is_some());
                 }
                 (None, Ok(_)) => {
                     *settings.borrow_mut() = None;
+                    *displayed_controls.borrow_mut() = None;
                     *state.borrow_mut() = None;
                     display_thread(
                         None,
@@ -1050,21 +1087,29 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let policy_path = policy_path.clone();
         let status = status.clone();
         let refresh = refresh.clone();
-        let settings = settings.clone();
+        let displayed_controls = displayed_controls.clone();
         let block_intent = block_intent.clone();
+        let scripted_reload = scripted_reload.clone();
         block.connect_clicked(move |_| {
-            let displayed = settings.borrow().as_ref().map(|p| p.block);
-            let Some(displayed) = displayed else {
-                refresh();
-                return;
-            };
             let unblock = block_intent.get();
-            let result = change_block(&policy_path, displayed, unblock);
+            let result = {
+                let displayed = displayed_controls.borrow();
+                match displayed.as_ref() {
+                    Some(displayed) => change_block(&policy_path, displayed, unblock),
+                    None => Err(std::io::ErrorKind::PermissionDenied.into()),
+                }
+            };
             match result {
-                Ok(()) => refresh(),
+                Ok(_) => {
+                    refresh();
+                    reload_scripted_projection(&scripted_reload);
+                }
                 Err(error) => {
                     refresh();
-                    status.set_text(&policy_error(error));
+                    reload_scripted_projection(&scripted_reload);
+                    status.set_text(&format!(
+                        "Action de blocage non confirmée ({error}). Une sauvegarde peut avoir pris effet ; vérifiez l’état rechargé avant une nouvelle action explicite."
+                    ));
                 }
             }
         });
@@ -1497,7 +1542,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use carnet_echo::community::thread;
+    use carnet_echo::community::{queue, thread};
     use std::fs;
 
     #[test]
@@ -1777,6 +1822,71 @@ mod tests {
     }
 
     #[test]
+    fn out_of_range_timed_block_is_rendered_without_panicking_or_unblocking() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(POLICY_NAME);
+        let deadline = std::time::UNIX_EPOCH
+            .checked_add(std::time::Duration::from_secs(10_000_000_000_000))
+            .unwrap();
+        let mut settings = seeded(&path, PersonaBlock::Until(deadline));
+        settings.admitted = true;
+        let mut policy = Policy::load(&path).unwrap();
+        policy.set(PERSONA_ID, settings);
+        policy.save().unwrap();
+
+        let displayed = actions::inspect_contact_controls(&path).unwrap();
+        let summary = contact_controls_summary(&displayed);
+
+        assert!(summary.contains("bloquée jusqu’au date UTC hors plage représentable"));
+        assert!(actively_blocked(
+            PersonaBlock::Until(deadline),
+            SystemTime::now()
+        ));
+        assert_eq!(
+            utc_deadline_text(deadline),
+            "date UTC hors plage représentable"
+        );
+    }
+
+    #[test]
+    fn stale_main_block_cannot_write_after_rook_is_de_admitted() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(POLICY_NAME);
+        let mut settings = seeded(&path, PersonaBlock::None);
+        settings.admitted = true;
+        settings.may_post = true;
+        let mut policy = Policy::load(&path).unwrap();
+        policy.set(PERSONA_ID, settings.clone());
+        policy.save().unwrap();
+        queue::enqueue(
+            &path,
+            queue::SyntheticContact::Direct {
+                sender: PERSONA_ID.into(),
+            },
+            queue::ContactRight::Post,
+            SystemTime::now(),
+        )
+        .unwrap();
+        introductions::present(&path, SystemTime::now()).unwrap();
+        let displayed = actions::inspect_contact_controls(&path).unwrap();
+
+        settings.admitted = false;
+        let mut policy = Policy::load(&path).unwrap();
+        policy.set(PERSONA_ID, settings);
+        policy.save().unwrap();
+        let before = fs::read(&path).unwrap();
+
+        assert_eq!(
+            change_block(&path, &displayed, false).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let document: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        assert!(!document["pending"].as_array().unwrap().is_empty());
+        assert_eq!(document["introduction"]["state"], "Pending");
+    }
+
+    #[test]
     fn reset_rejects_corruption_without_deleting_the_exact_thread_file() {
         let dir = tempfile::tempdir().unwrap();
         let policy_path = dir.path().join(POLICY_NAME);
@@ -1839,13 +1949,19 @@ mod tests {
         for block in [PersonaBlock::Indefinitely, PersonaBlock::Until(deadline)] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join(POLICY_NAME);
-            let original = seeded(&path, block);
-            change_block(&path, block, true).unwrap();
+            let mut original = seeded(&path, block);
+            let unrelated = original.clone();
+            original.admitted = true;
+            let mut policy = Policy::load(&path).unwrap();
+            policy.set(PERSONA_ID, original.clone());
+            policy.save().unwrap();
+            let displayed = actions::inspect_contact_controls(&path).unwrap();
+            change_block(&path, &displayed, true).unwrap();
             let mut expected = original.clone();
             expected.block = PersonaBlock::None;
             let policy = Policy::load(&path).unwrap();
             assert_eq!(policy.get(PERSONA_ID), Some(&expected));
-            assert_eq!(policy.get("unrelated"), Some(&original));
+            assert_eq!(policy.get("unrelated"), Some(&unrelated));
         }
     }
 
@@ -1898,12 +2014,27 @@ mod tests {
     }
 
     #[test]
-    fn stale_block_sets_indefinite_instead_of_toggling_fresh_block() {
+    fn stale_block_cannot_overwrite_a_newer_policy_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(POLICY_NAME);
-        let mut expected = seeded(&path, PersonaBlock::Indefinitely);
-        change_block(&path, PersonaBlock::None, false).unwrap();
-        expected.block = PersonaBlock::Indefinitely;
+        let mut expected = seeded(&path, PersonaBlock::None);
+        expected.admitted = true;
+        let mut policy = Policy::load(&path).unwrap();
+        policy.set(PERSONA_ID, expected.clone());
+        policy.save().unwrap();
+        let displayed = actions::inspect_contact_controls(&path).unwrap();
+
+        expected.block =
+            PersonaBlock::Until(std::time::UNIX_EPOCH + std::time::Duration::from_secs(60));
+        policy.set(PERSONA_ID, expected.clone());
+        policy.save().unwrap();
+        let before = fs::read(&path).unwrap();
+
+        assert_eq!(
+            change_block(&path, &displayed, false).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
         assert_eq!(
             Policy::load(&path).unwrap().get(PERSONA_ID),
             Some(&expected)
@@ -1915,13 +2046,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(POLICY_NAME);
         let deadline = std::time::UNIX_EPOCH + std::time::Duration::new(4_000_000_000, 123);
-        let original = seeded(&path, PersonaBlock::Until(deadline));
-        assert!(change_block(
-            &path,
-            PersonaBlock::Until(deadline + std::time::Duration::from_nanos(1)),
-            true
-        )
-        .is_err());
+        let mut original = seeded(&path, PersonaBlock::Until(deadline));
+        original.admitted = true;
+        let mut policy = Policy::load(&path).unwrap();
+        policy.set(PERSONA_ID, original.clone());
+        policy.save().unwrap();
+        let displayed = actions::inspect_contact_controls(&path).unwrap();
+        original.block = PersonaBlock::Until(deadline + std::time::Duration::from_nanos(1));
+        policy.set(PERSONA_ID, original.clone());
+        policy.save().unwrap();
+        let before = fs::read(&path).unwrap();
+
+        assert_eq!(
+            change_block(&path, &displayed, true).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
         assert_eq!(
             Policy::load(&path).unwrap().get(PERSONA_ID),
             Some(&original)
