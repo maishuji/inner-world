@@ -136,6 +136,25 @@ impl Policy {
         self.personas.insert(persona_id, settings);
     }
 
+    // Edit only display and rights fields; never replay a retained block.
+    pub(crate) fn update_contact_preferences(
+        &mut self,
+        id: &str,
+        nickname: String,
+        may_post: bool,
+        may_interrupt: bool,
+    ) -> io::Result<()> {
+        let settings = self
+            .personas
+            .get_mut(id)
+            .filter(|settings| settings.admitted)
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        settings.nickname = nickname;
+        settings.may_post = may_post;
+        settings.may_interrupt = may_interrupt;
+        Ok(())
+    }
+
     // Acceptance changes admission, not block policy: replaying an expired block
     // through set() would incorrectly suppress unrelated retained ledger records.
     pub(crate) fn admit_introduction_subject(&mut self) {
