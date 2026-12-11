@@ -33,6 +33,8 @@ On application baseline `41f26e7` (the PR #16 integration), Rust 1.90 built the 
 
 The subsequent approved-interest checkpoint, based on `c0a9df8`, retains those cases and adds three scripted desktop tests: legacy default-off/revocation/restart, stale selection retry, and independent safety controls while off. All **24 desktop tests** pass with the explicit v4 approval fixtures. The existing generic queue and introduction cases are not evidence of queued thread delivery.
 
+The contact-controls checkpoint based on `ae3cca4` adds four desktop cases: nickname/rights persistence, timed block and unblock, stale settings recovery, and out-of-range deadline rendering. All **28 tests across six scripts** pass after those additions. Core tests inject the clock to verify eligibility one nanosecond before and exactly at expiry; desktop tests verify the visible future deadline and persistence without sleeping for 15 minutes. The policy schema stays at v4.
+
 The original session accessibility service returned a nonexistent socket and prevented discovery. Early diagnostic activation unexpectedly changed the desktop accessibility preference; it was restored to its original effective `false` value with the dconf key unset. The final runner avoids that settings-write path. Read-only checks after the successful suite confirmed the preference remained `false` and the key unset.
 
 AT-SPI emits existing deprecation/cache warnings; passing runs still require actual successful assertions. These results validate scripted interaction, not real-provider safety, Debian login delivery, or subjective owner acceptance. The normal-binary suite is a local command; this change does not add it to hosted CI.
@@ -47,7 +49,8 @@ Use disposable synthetic data only. Do not enter personal conversation material,
 4. In a trial with Rook admitted and daily rituals explicitly enabled, exercise a constructive scripted trial with explicit Start and Show. In a new trial choose a harmful variant: only suppression status should appear. Stop a pending constructive turn, reopen and confirm it is not shown.
 5. Select the explicit danger simulation. Identify the guidance as application help, not persona speech or a claim that someone was notified. Reopen and verify the guidance remains. A separately confirmed new trial exits that scenario; cancelling must change nothing.
 6. In an eligible thread with the interest explicitly enabled and no stopped/danger scenario, review the local-only COM-07 stub terms, then cancel. In a separate approved synthetic trial, verify one recorded request with exactly the displayed fixed text. Exercise its simulated failure and then use a supplied local reply. No real send is available.
-7. Return to the thread without archiving anything. Report whether you would voluntarily revisit this space, and why or why not.
+7. Open **Réglages de la persona**. Select the supplied alternate nickname Rowan, change posting and interruption separately, and confirm the stable synthetic identity is unchanged after restart. Try a 15-minute block and read its deadline; reopen to verify it remains blocked, then explicitly unblock. Saved replies should remain. This does not enable notifications, and unblock does not replay suppressed contacts.
+8. Return to the thread without archiving anything. Report whether you would voluntarily revisit this space, and why or why not.
 
 Record the application commit, trial outcomes, confusion or unexpected behavior, and whether the experience merits another iteration. Do not put personal trial text or secrets in the report. Automated checks cannot supply this answer on the owner's behalf.
 
