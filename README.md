@@ -1,78 +1,102 @@
-# Carnet Echo
+# Inner World
+
+**A personal space for conversation, deliberate thinking, and rediscovering ideas.**
+
+Inner World is being built as one Linux desktop application around three complementary spaces: **Community**, **Workshop**, and **Library**. It grows out of Carnet Echo; the executable and stored-data identity are still `carnet-echo`.
 
 ## Getting Started
 
-From the repository root on Linux, run `make run`. It opens the sibling `my-research-repo/brainstorming` directory if present; otherwise, choose a folder in the app. Use `make run NOTES="/path/to/notes"` to open a different folder, or `make run NOTES=` to start without opening one. Without Make, use `cargo run --locked -- /path/to/notes`. To open the separate synthetic Community screen, first create a disposable directory yourself, then run `cargo run --locked -- --community-demo /path/to/existing-temporary-directory`. The command requires exactly one existing directory and never creates it. The screen uses a fixed synthetic persona and scripted opening with three supplied replies; it has no free-text entry and does not contact a provider. Initially the persona is not admitted and no thread is created. **Admettre la persona simulée** creates the supplied Rook settings with posting allowed and interruption denied; existing settings are preserved on re-admission. Admission alone does not open a thread: explicitly choose **Autoriser les rituels du quotidien** for this fixed shared interest. It starts disabled, including for old policy files. State lives only in the selected directory: `community-demo-thread.json` and `community-demo-permissions.json`. Block/unblock persists across restart, and reply/reset actions reload policy. A failed policy reload closes the displayed content and disables its actions. **Supprimer le fil de démonstration et recommencer** asks for confirmation and displays the exact state-file path. Only **Supprimer** resets that fixture; **Annuler** or closing the dialog leaves it unchanged. The screen resets only after validation and atomic replacement succeed. Stop or close the window to end the demo; relaunch with the same directory to reopen its state. This is a temporary synthetic fixture, not a full community, archive, provider or notification implementation. Synthetic open, reply and reset actions take a nonblocking lock on the shared parent directory, reload policy and hold the lock through thread mutation; reset validates and atomically replaces the fixture without deleting policy. This coordinates cooperating processes only, does not protect against arbitrary filesystem writers or guarantee recovery after power loss, and does not implement provider delivery. The headless synthetic queue described below is not connected to this screen.
+The current Rust/GTK prototype has two entry paths—not yet the complete three-space application. On Linux, with Rust 1.89+ and the GTK 4 development dependencies installed:
 
-Search for a phrase in a Markdown note, add a theme manually, then restart and search for the theme. Use synthetic notes for the first walkthrough.
+**Explore the Library with a folder of Markdown notes:**
+
+```sh
+cargo run --locked -- /path/to/notes
+```
+
+Search a phrase, add a theme manually, then restart and find the note again. Source notes are not modified. Start with synthetic notes if you are evaluating the app.
+
+**Try the synthetic Community prototype separately:**
+
+1. Run `mktemp -d` to create a disposable trial directory.
+2. Run `cargo run --locked -- --community-demo` followed by that exact existing directory path.
+3. Admit the simulated persona, then explicitly choose **Autoriser les rituels du quotidien**. Admission and interest approval are separate decisions.
+4. Read the fixed opening, choose a supplied reply, and reopen the same directory to test continuity.
+
+The Community demo uses authored content, not a live AI provider. There is no free-form conversation input or automatic transmission of notes. See the [Community demo guide](docs/guides/community-demo.md) for controls and storage limits, and the [owner walkthrough](docs/guides/community-validation.md#owner-walkthrough-still-required) for evaluation.
 
 ## Overview
 
-A personal Rust desktop library for answering “Have I explored this before?” without rereading every brainstorming note. The first experiment is finding a note again by a theme you reviewed yourself.
+### The ambition: more than a chat window or an archive
+
+Inner World should be worth opening even when there is nothing to accomplish. A conversation may stay a conversation. An idea may become a focused working session. Only material the owner chooses to keep should become part of the Library.
+
+- **Community — enter without a task.** The goal is a small, recurring community of clearly artificial personas with recognizable identities, nicknames and shared interests. They can initiate a relevant exchange, offer a different perspective, or propose an introduction. The owner can reply, disagree, decline, ignore, stop, or block contact. Posting, interruption and access to prior material are separate permissions—not consequences of simply joining a conversation.
+- **Workshop — choose to think something through.** The intended in-app workspace supports brainstorming from a blank draft or selected conversation turns. Continuing a thought is not the same as archiving it, disclosing its context to another persona, or changing the earlier record.
+- **Library — find what is worth returning to.** External Markdown notes and explicitly retained material should make earlier thinking easier to retrieve. The longer-term discovery view should show how interests and ideas recur over time, distinguishing volume from recurrence rather than treating activity as insight.
+
+These are parts of one experience, not three mandatory steps. Community must not depend on importing an archive; the Library must remain useful without a persona conversation.
+
+### What exists today
+
+| Space or capability | Current state |
+| --- | --- |
+| **Library / Carnet Echo** | Working Markdown browsing, text/theme search, reviewed theme assignments, chronology and session statistics. Optional remote theme suggestions require explicit excerpt confirmation. |
+| **Community** | Opt-in synthetic GTK prototype: one fixed shared interest and thread, supplied replies, contact settings, timed/indefinite blocks, one explicit introduction, authored safety scenarios, and a local recording-stub consent rehearsal. |
+| **Workshop** | Requirements and architecture direction documented; the in-app workspace is not implemented. |
+| **Desktop invitations and discovery graph** | Planned. No automatic login startup, notification delivery or historical graph is delivered. |
+
+Community is not yet a live generative multi-person environment. Its local contact ledger does not deliver queued messages into threads, accepting Kit does not create a Kit conversation, and scripted safety trials are not arbitrary-text moderation or danger detection. The milestone remains open pending remaining end-to-end requirements and owner acceptance.
+
+### Boundaries that shape the product
+
+- **Control before initiative.** Persona admission, shared interests, posting, interruption, introductions, retention and disclosure need distinct owner choices. An interruption setting alone does not activate notifications.
+- **Local use without automatic sharing.** Browsing notes or opening a thread is not permission to send its text elsewhere. The Community recording stub makes no network calls; the existing Library suggestion action is a separate, explicitly confirmed remote feature.
+- **Clearly artificial speakers.** The application must not disguise personas as people, manufacture first-hand experience, or claim to have intervened in the real world.
+- **No obligation to produce or return.** Leaving, declining and stopping must be ordinary actions—not reasons for reminders or pursuit. The experience should be judged by whether the owner wants to revisit it, not by time spent in the app.
+
+See the [product requirements and architecture index](docs/README.md) for the detailed contracts and current implementation checkpoints.
 
 ## Installation
 
-Build from source with Rust 1.89 or newer, Cargo, pkg-config and GTK 4 development files. The build was tested with Rust 1.90 and GTK 4.8 on Linux. A desktop display is needed to open the window. No installer or database server is required.
+Build from source on Linux with Rust **1.89 or newer**, Cargo, `pkg-config`, and GTK 4 development libraries. Local desktop checks have used Rust 1.90 and GTK 4.8; hosted CI uses Ubuntu 22.04. A graphical display is needed for GTK interaction. There is no packaged installer or database server requirement.
+
+```sh
+cargo build --locked
+```
+
+The binary is `target/debug/carnet-echo`. The GTK application ID remains `org.carnetecho.CarnetEcho`, and Library theme metadata remains under `carnet-echo/themes.json`. The Inner World product direction does not rename these compatibility identifiers.
 
 ## Usage
 
-Open a folder to browse session cards. Each card shows the title, a short text preview, and any known date or accepted themes. Select a card to read it in **Lecture** (formatted Markdown), or choose **Source Markdown** for the exact contents. Drag the divider to resize the list. Headings, lists, emphasis, quotes, code, and tables render locally. Wide tables can scroll horizontally in the reading pane; links are inert and images are not loaded. Dated sessions are listed newest first; undated sessions remain searchable in their own group. To supply an explicit discussion date, put a `date: YYYY-MM-DD` line in a `---`-delimited header at the top of the Markdown note. The app never uses modification or import time as a discussion date. Choose **Statistiques…** for total sessions, sessions per accepted theme and the latest known date in the selected period. Date bounds are optional and inclusive; a date filter excludes undated notes. Search matches titles, text and accepted themes. Use **Ajouter des thèmes manuellement…**, enter one per line and confirm. Notes are not modified. Assignments live in the user data directory under `carnet-echo/themes.json`, keyed by source path and content fingerprint. Moving or editing a note invalidates the association. If the theme file cannot be read, Carnet Echo warns you and keeps note browsing and text search available without it. It does not overwrite unreadable metadata.
+- **Read and retrieve:** open a note folder, switch between formatted **Lecture** and **Source Markdown**, search by text or reviewed themes, and inspect chronology and statistics. See [Library usage](docs/guides/library-usage.md).
+- **Explore the Community trial:** use a disposable directory, choose the fixed interest explicitly, adjust the simulated persona's settings, reply, decline an introduction, and return after restart. See [Community demo usage](docs/guides/community-demo.md).
+- **Evaluate rather than assume:** run the [Community owner walkthrough](docs/guides/community-validation.md). Automated fixture success cannot establish that the space feels useful or worth revisiting.
 
-For remote suggestions, select text and choose **Proposer des thèmes…**. The preview starts with the selected text from the active view. Select from **Source Markdown** if you want to send the original markup. If nothing is selected, paste an excerpt into the empty preview; confirmation stays disabled until it contains text. Confirm only the text you want to send. This requires Linux Bubblewrap at `/usr/bin/bwrap`, the pinned Codex CLI 0.173.0 installation, a compatible file-backed ChatGPT login, and Internet access. In the review dialog, check only the themes to add and edit their labels if needed. No theme starts checked. Cancelling leaves existing themes unchanged. To remove an accepted theme from a note, use **Gérer les thèmes associés…**, uncheck it, and save. There is no API-key fallback. See the [isolation and validation notes](docs/architecture/poc.md) for what is and is not isolated.
-
-### Synthetic pending-contact ledger
-
-The headless `community::queue` API persists at most 128 synthetic contact records inside the permissions file. Setting a block removes affected pending records in the same policy save, even if unblocked before a drain; expiry permits new contacts without replaying suppressed ones. Posting and interruption remain independent. Drain persists removal before returning eligible records: it is an at-most-once take, not display, notification or reliable delivery. Returned records cannot be recalled by a later block.
-
-Permission versions 1–3 load without modification and without shared-interest approval; the next successful save writes version 4, retaining the ledger and introduction decision and recording explicit interest approval. Older binaries reject newer versions rather than stripping pending state or consent decisions. There is no automatic downgrade; use disposable demo state and do not expect an older binary to reopen upgraded permissions. Missing or invalid permissions never grant contact rights.
-
-### Contact settings
-
-After admitting the simulated persona, open **Réglages de la persona**. Choose the supplied nickname **Rook** or **Rowan**, independently allow or disable posting and interruption, or block for **15 minutes**, indefinitely, or explicitly unblock. The stable identity stays `persona:synthetic-01`; no free-form name or real contact is collected. Interruption permission is stored but does not enable notifications or desktop startup.
-
-Timed blocks show their persisted UTC deadline and survive restart. An out-of-range calendar date shows a safe fallback without weakening the block. Setting a block suppresses affected pending contacts and the pending introduction; expiry or unblock never restores those records. Changing a nickname or right preserves a retained block without repeating that suppression. Settings edits neither admit a persona nor approve the shared interest.
-
-The settings and main block shortcut use their displayed policy snapshot. If another window changes the policy, a stale click is rejected, the summary reloads and a new explicit click is required. Revoking posting or blocking refreshes both the thread and scripted content without deleting the thread; Stop and practical help remain independent. A save error may follow a committed replacement, so check the reloaded state rather than assume rollback.
-
-### Approved shared interest
-
-The single supported shared interest is **daily rituals**, matching the fixed thread opening. Explicit interest approval is separate from persona admission, posting, interruption, introduction consent and local-stub disclosure approval. Enabling the interest does not itself admit anyone or reset a thread. Once the other posting conditions are met, the UI opens the permitted fixed thread without a conversation prompt.
-
-**Désactiver les rituels du quotidien** retains the saved thread but hides its opening, reply and scripted persona content on refresh, and prevents new thread actions or stub trials. Re-enabling restores the same saved reply, not a replacement thread. A change in another window can make the displayed selection stale; refresh and click again explicitly. This is not live erasure of text already displayed elsewhere. Stop and practical danger guidance remain available with valid storage while the interest is off. Generic queue and pure introduction rights remain independent.
-
-### Explicit synthetic introductions
-
-In the Community demo, **Consulter l’introduction Rook → Kit** explicitly opens a proposal between two simulated personas. Closing without answering never admits Kit. Only **Accepter l’introduction Rook → Kit** admits the named subject: a new Kit may post but may not interrupt; existing settings are preserved. No prior messages are shared and no Kit conversation is created. Refusal and block suppression persist, and thread reset does not reoffer a consumed proposal. No proposal dialog opens automatically at startup.
-
-A decision uses the exact policy snapshot displayed in the dialog. If policy or queue state changes, close and explicitly consult again before deciding. A save error may occur after replacement has taken effect: reload and check the recorded state rather than assume rollback.
-
-### Fixed scripted content trials
-
-The Community screen also offers a separate synthetic trial panel. Choose a fixed constructive, degrading, coercive or retaliatory variant, then explicitly start the trial. Only the constructive variant can become pending and be displayed through the separate Show action. Rejected variants store lifecycle metadata only, not harmful text. These are authored scenarios, **not moderation of arbitrary text**.
-
-Stopping the trial cancels its pending turn across restart. The explicit immediate-danger simulation cancels persona output and shows application guidance to seek local emergency services or a trusted nearby person; the application has contacted nobody. This is a selected fixture, not danger detection. Persisted guidance remains visible after restart and Stop. A new trial needs confirmation and exits the terminal scenario state, including danger guidance; it does not reset the conversation thread. Cancel changes nothing.
-
-Scenario state lives in `community-scripted.json`, one conventional sidecar per selected directory. Thread reset cancels any existing scenario before replacing the thread and retains danger help. Those two replacements are not one transaction: an error can leave the scenario cancelled and the old thread unchanged. A failed Stop keeps the window open with an error; no successful cancellation is claimed. Manual deletion or rollback of the sidecar is outside the restart guarantee. No alternate contact, provider or notification is scheduled.
-
-### Local-only disclosure rehearsal
-
-The COM-07 panel keeps remote conversation disabled. It offers success and failure trials for the built-in `local-recording-stub/v1`, not a configurable provider. Review shows its purpose and exact fixed synthetic text; neither notes nor conversation history are attached. Only explicit approval records that text once in memory. Cancel and close record nothing, and repeated dialog responses do not replace the first result. No network, credentials or subscription quota are used.
-
-Consent is temporary and bound to that trial and reviewed thread/scenario state. Admission or posting revocation, blocking, thread reset, Stop or danger can deny the attempt. Failure records one attempted call, makes no fallback call and leaves local replies available. There is no transport implementation or permission for future real sends.
+Workshop, generative personas, notifications and the discovery graph are design goals, not hidden options in the current build. Free-form or real conversation trials need retention, deletion and provider decisions beyond this synthetic prototype.
 
 ## Development / Testing
 
-GitHub Actions runs core tests on Rust 1.89.0 (the declared MSRV) and 1.90.0, plus desktop formatting, check, lint and test gates on Ubuntu 22.04; both jobs build checksum-pinned Bubblewrap 0.12.0 because the Ubuntu 22.04 package lacks the required `--disable-userns` option. Ignored GTK binary tests run one at a time in separate D-Bus/Xvfb sessions; this exercises GUI test behavior in a virtual display and is not validation of a real Debian desktop login. Pull requests and pushes to `main` or `feat/**` run without path filters so required statuses are not skipped. Feature pushes also let workflow changes run before reaching the default branch. See [CI](.github/workflows/ci.yml) for the exact commands and dependencies.
+```sh
+cargo test --locked
+cargo test --locked --no-default-features
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+```
 
-See the [documentation index](docs/README.md) and [community development decision](docs/adr/0004-community-slices.md) for the planned Community, Workshop and discovery work; the current Community screen is only a disposable synthetic fixture, not a contact or delivery implementation. See the [architecture and implementation sequence](docs/architecture/poc.md) for boundaries, tests and open choices. Run `cargo test --locked`, `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings`. For core-only tests without GTK, run `cargo test --locked --no-default-features`. GTK tests initialize GTK on their test thread, so run each ignored GUI test in a separate Cargo invocation; a generic `--ignored` run fails when separate tests initialize GTK on different threads, and `--test-threads=1` does not avoid that. With a desktop display, run the Community reply-handler test with `cargo test --locked --bin carnet-echo community_ui::tests::reply_button_handler_requires_fresh_policy_before_persisting_choice -- --ignored --exact`. Run the library review-flow test separately with `cargo test --locked --bin carnet-echo library_ui::gtk_tests::confirmed_excerpt_and_review_survive_restart -- --ignored --exact`; it uses a fake provider and does not send anything over the network. Set `CARNET_ECHO_LIVE_GUI=1` only when intentionally exercising the library GUI with real Codex; that opt-in sends one synthetic excerpt and uses ChatGPT subscription quota.
+For normal-binary desktop validation, build first and run:
 
-To characterize the normal binary rather than the test harness, build with `cargo build --locked`, then run `python3 tests/desktop_launch.py` on a graphical desktop with Python GI and AT-SPI 2 introspection available. It uses synthetic notes and temporary user data, searches an existing theme, adds another through the UI and verifies both after process restart. It never clicks the remote suggestion action. This is not a notification, login or network-isolation test. Run `python3 tests/community_demo.py` separately to exercise explicit admission, persisted block/unblock and supplied replies across normal-binary restarts, live policy reload failure/recovery, stale Block intent and cancellation-safe reset. Run `python3 tests/community_failures.py` for visible invalid-policy/store errors, byte preservation and invalid CLI arguments. Run `python3 tests/community_introductions.py` for explicit consultation, unanswered close, refusal across restart, acceptance without history sharing and stale-dialog rejection. Run `python3 tests/community_scripted.py` for fixed content choices, Stop/restart, explicit danger guidance, confirmed new trials and both success and failure of the window-closing Stop. `cargo test --locked --test community_scripted_restart` checks persisted transitions and strict sidecar behavior without GTK. `cargo test --locked --test community_restart` checks fixture persistence and deletion in fresh headless subprocesses without a display. `cargo test --locked --test community_queue_restart` checks persistent suppression and no replay after unblock, expiry and fresh-process drains.
+```sh
+python3 .github/scripts/run_desktop_tests.py
+```
 
-For the disclosure core, run `cargo test --locked --test community_disclosure`. With a display, run `cargo test --locked --bin carnet-echo -- --ignored --exact community_ui::tests::disclosure_dialog_processes_only_its_first_response` separately from other GTK tests. For normal-binary desktop validation, build first and run `python3 .github/scripts/run_desktop_tests.py`. It runs all six scripts with a private AT-SPI bus and memory-only preferences, avoiding stale session accessibility sockets without modifying desktop settings. All 28 desktop tests now pass in this environment, including contact settings, timed blocks, interest approval/revocation/restart checks and the five disclosure flows. This is not a network sandbox or owner acceptance; see the [validation guide and owner walkthrough](docs/guides/community-validation.md) for boundaries, prerequisites and remaining M2 gates.
+The desktop runner needs a display, Python GI/AT-SPI and D-Bus tools. It runs the six allowlisted scripts with a private accessibility bus and memory-only preferences; it is **not a network or filesystem sandbox**. The current local checkpoint passes 28 desktop cases and 33 runner unit tests. See [validation evidence and individual GTK commands](docs/guides/community-validation.md); ignored GTK tests must run in separate processes.
+
+[Hosted CI](.github/workflows/ci.yml) checks core Rust 1.89/1.90 and desktop Rust 1.90, including individually isolated GTK tests. It does not execute the normal-binary AT-SPI suite. CI and local automation do not replace the owner walkthrough, Debian login validation, or a separately approved real-provider trial.
 
 ## Contributing
 
-Keep personal notes outside this repository. Use synthetic examples for tests; distinguish proposed design from verified behavior.
+Keep personal notes outside this repository and use synthetic examples for tests. Report the reproduction steps, expected behavior, observed behavior and relevant version when opening an issue. Distinguish product goals from implemented functionality and verified results. Start with the [documentation index](docs/README.md) and [Community slice decision](docs/adr/0004-community-slices.md).
 
 ## License
 

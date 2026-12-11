@@ -21,6 +21,31 @@ python3 .github/scripts/run_desktop_tests.py tests/community_disclosure.py --tim
 python3 -B -m unittest discover -s .github/scripts -p 'test_*.py'
 ```
 
+### Targeted headless checks
+
+```sh
+cargo test --locked --no-default-features --test community_restart
+cargo test --locked --no-default-features --test community_queue_restart
+cargo test --locked --no-default-features --test community_scripted_restart
+cargo test --locked --no-default-features --test community_disclosure
+```
+
+These respectively exercise synthetic thread restart/reset, queued suppression without replay, fixed scripted lifecycle, and the closed recording-stub consent boundary. They do not substitute for the normal-binary desktop suite.
+
+### Run individual GTK regressions
+
+GTK initializes on the selected test thread. Run each ignored GUI test in its own process; a combined `--ignored` invocation is not supported, and `--test-threads=1` does not fix that initialization boundary. With a display:
+
+```sh
+cargo test --locked --bin carnet-echo -- --ignored --exact community_ui::tests::reply_button_handler_requires_fresh_policy_before_persisting_choice
+cargo test --locked --bin carnet-echo -- --ignored --exact community_ui::tests::disclosure_dialog_processes_only_its_first_response
+cargo test --locked --bin carnet-echo -- --ignored --exact library_ui::gtk_tests::confirmed_excerpt_and_review_survive_restart
+```
+
+Check that each command actually runs one selected test; a misspelled exact name can otherwise report success with zero tests. The default Library GTK regression uses a fake provider. `CARNET_ECHO_LIVE_GUI=1` instead opts into a real Codex check that sends a synthetic excerpt and consumes subscription quota; it is not part of ordinary offline validation.
+
+Hosted CI runs each ignored GTK binary test in a separate D-Bus/Xvfb session. This tests virtual-display interaction, not an actual Debian login session. It builds checksum-pinned Bubblewrap 0.12.0 in its ephemeral runner because the Ubuntu 22.04 distro package lacks the required `--disable-userns` flag. That CI helper is not a local installation command. See the [workflow](../../.github/workflows/ci.yml) and [isolation evidence](../architecture/poc.md) rather than removing the flag or skipping the boundary test.
+
 ### What is isolated
 
 The runner creates disposable HOME/XDG directories, a private runtime directory and a private D-Bus session without service directories. It explicitly starts an AT-SPI launcher, verifies that its socket belongs to the temporary runtime, and passes that address to the test process and GTK children. The memory settings backend is established before service startup. It does not write desktop preferences, restart the owner's accessibility service, or use the session's stale accessibility socket.
