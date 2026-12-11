@@ -514,6 +514,7 @@ mod tests {
         value.as_object_mut().unwrap().remove("pending");
         value.as_object_mut().unwrap().remove("next_contact_id");
         value.as_object_mut().unwrap().remove("introduction");
+        value.as_object_mut().unwrap().remove("shared_interests");
         let legacy = serde_json::to_vec_pretty(&value).unwrap();
         fs::write(&path, &legacy).unwrap();
         let mut policy = Policy::load(&path).unwrap();
@@ -532,7 +533,7 @@ mod tests {
         let mut policy = Policy::load(&path).unwrap();
         policy.save().unwrap();
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved["version"], 3);
+        assert_eq!(saved["version"], 4);
         assert_eq!(saved["pending"], serde_json::json!([]));
         assert_eq!(saved["next_contact_id"], 0);
         assert_eq!(saved["personas"], value["personas"]);
@@ -546,6 +547,7 @@ mod tests {
         let mut value: serde_json::Value = serde_json::from_str(&valid).unwrap();
         value["version"] = 2.into();
         value.as_object_mut().unwrap().remove("introduction");
+        value.as_object_mut().unwrap().remove("shared_interests");
         let valid = value.to_string();
         let mut cases = vec!["{".to_owned()];
         for field in ["version", "personas", "next_contact_id", "pending"] {

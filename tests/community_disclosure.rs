@@ -30,6 +30,10 @@ fn rights(p: &ScenarioPaths, admitted: bool, post: bool, block: PersonaBlock) {
             block,
         },
     );
+    policy.set_interest_enabled(
+        carnet_echo::community::permissions::SharedInterest::DailyRituals,
+        true,
+    );
     policy.save().unwrap();
 }
 fn files(p: &ScenarioPaths) -> Vec<(String, Vec<u8>)> {
