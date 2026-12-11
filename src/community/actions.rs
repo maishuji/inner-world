@@ -12,14 +12,16 @@
 //! corrupt data is `InvalidData`, contention is `WouldBlock`, and unsafe targets
 //! are `InvalidInput`. Other filesystem errors are preserved without logging.
 
-use super::storage::DirectoryLock;
+use super::storage::{self, DirectoryLock};
 use super::{
     permissions::{PersonaBlock, PersonaPolicy, Policy, SharedInterest},
     thread::{self, SuppliedReply, Thread, ThreadError},
     ContactBlocks,
 };
 use std::{
-    fmt, io,
+    ffi::OsString,
+    fmt, fs, io,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -184,9 +186,30 @@ pub enum ContactControl {
 
 /// Rook's displayed policy and an opaque exact snapshot of its source.
 pub struct ContactControlsView {
-    path: PathBuf,
+    literal_path: OsString,
+    parent: ContactPolicyParent,
     snapshot: Option<Vec<u8>>,
     policy: Option<PersonaPolicy>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ContactPolicyParent {
+    canonical_path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+impl ContactPolicyParent {
+    fn resolve(path: &Path, guard: &DirectoryLock) -> io::Result<Self> {
+        let canonical_path = fs::canonicalize(storage::parent(path))?;
+        let metadata = fs::metadata(&canonical_path)?;
+        guard.check(path)?;
+        Ok(Self {
+            canonical_path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
 }
 
 impl fmt::Debug for ContactControlsView {
@@ -213,18 +236,25 @@ impl ContactControlsView {
 pub fn inspect_contact_controls(policy_path: &Path) -> io::Result<ContactControlsView> {
     let guard = DirectoryLock::acquire(policy_path)?;
     let policy = Policy::load_locked(policy_path, &guard)?;
-    Ok(contact_controls_view(policy_path, policy))
+    let parent = ContactPolicyParent::resolve(policy_path, &guard)?;
+    Ok(contact_controls_view(policy_path, parent, policy))
 }
 
-fn contact_controls_view(path: &Path, mut policy: Policy) -> ContactControlsView {
+fn contact_controls_view(
+    path: &Path,
+    parent: ContactPolicyParent,
+    mut policy: Policy,
+) -> ContactControlsView {
     ContactControlsView {
-        path: path.to_owned(),
+        literal_path: path.as_os_str().to_owned(),
+        parent,
         snapshot: policy.snapshot.take(),
         policy: policy.get(thread::PERSONA_ID).cloned(),
     }
 }
 
-/// Save an explicit target only if the displayed path and exact policy bytes still match.
+/// Save an explicit target only if the literal path, resolved parent directory,
+/// and exact policy bytes still match the displayed snapshot.
 /// Stale intent returns `WouldBlock`; an absent or unadmitted contact returns
 /// `PermissionDenied`. This does not admit a persona or change thread history.
 pub fn apply_contact_control(
@@ -235,7 +265,11 @@ pub fn apply_contact_control(
 ) -> io::Result<ContactControlsView> {
     let guard = DirectoryLock::acquire(policy_path)?;
     let mut policy = Policy::load_locked(policy_path, &guard)?;
-    if displayed.path != policy_path || displayed.snapshot != policy.snapshot {
+    let parent = ContactPolicyParent::resolve(policy_path, &guard)?;
+    if displayed.literal_path != policy_path.as_os_str()
+        || displayed.parent != parent
+        || displayed.snapshot != policy.snapshot
+    {
         return Err(io::ErrorKind::WouldBlock.into());
     }
     let id = thread::PERSONA_ID;
@@ -278,7 +312,7 @@ pub fn apply_contact_control(
         | ContactControl::Unblock => policy.set(id, settings),
     }
     policy.save_locked(&guard)?;
-    Ok(contact_controls_view(policy_path, policy))
+    Ok(contact_controls_view(policy_path, parent, policy))
 }
 
 #[cfg(test)]

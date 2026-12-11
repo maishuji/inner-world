@@ -339,3 +339,156 @@ fn timed_blocks_reject_overflow_and_pre_epoch_deadlines_before_writing() {
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 }
+
+#[test]
+fn literal_path_alias_cannot_apply_a_displayed_intent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("policy.json");
+    setup(&path);
+    let original = fs::read(&path).unwrap();
+    let displayed = inspect_contact_controls(&path).unwrap();
+    let alias = dir.path().join("./policy.json");
+    assert_ne!(alias.as_os_str(), path.as_os_str());
+    assert_eq!(fs::read(&alias).unwrap(), original);
+    let result = apply_contact_control(
+        &alias,
+        &displayed,
+        ContactControl::SetPosting(false),
+        UNIX_EPOCH,
+    );
+    assert_eq!(
+        (
+            result.err().map(|error| error.kind()),
+            fs::read(&path).unwrap()
+        ),
+        (Some(ErrorKind::WouldBlock), original)
+    );
+}
+
+#[test]
+fn relative_intent_cannot_be_retargeted_by_changing_cwd() {
+    const CHILD: &str = "CARNET_CONTACT_CONTROLS_CWD_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let path = Path::new("store/policy.json");
+        let original = fs::read(path).unwrap();
+        let displayed = inspect_contact_controls(path).unwrap();
+        std::env::set_current_dir("../second").unwrap();
+        assert_eq!(fs::read(path).unwrap(), original);
+        let result = apply_contact_control(
+            path,
+            &displayed,
+            ContactControl::SetPosting(false),
+            UNIX_EPOCH,
+        );
+        assert_eq!(
+            (
+                result.err().map(|error| error.kind()),
+                fs::read(path).unwrap()
+            ),
+            (Some(ErrorKind::WouldBlock), original)
+        );
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first/store/policy.json");
+    let second = dir.path().join("second/store/policy.json");
+    setup(&first);
+    let original = fs::read(&first).unwrap();
+    fs::create_dir_all(second.parent().unwrap()).unwrap();
+    fs::write(&second, &original).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "relative_intent_cannot_be_retargeted_by_changing_cwd",
+        ])
+        .env(CHILD, "1")
+        .current_dir(dir.path().join("first"))
+        .spawn()
+        .unwrap();
+    let timeout = std::time::Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("working-directory regression child timed out");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        status.success(),
+        "working-directory regression child: {status}"
+    );
+    assert_eq!(fs::read(&first).unwrap(), original);
+    assert_eq!(fs::read(&second).unwrap(), original);
+}
+
+#[test]
+fn expired_block_preferences_preserve_a_live_pending_introduction() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("policy.json");
+    setup(&path);
+    let mut policy = Policy::load(&path).unwrap();
+    let mut kit = policy.get(KIT_ID).unwrap().clone();
+    kit.admitted = false;
+    policy.set(KIT_ID, kit);
+    policy.save().unwrap();
+    let at = UNIX_EPOCH + Duration::new(1_000, 321);
+    assert_eq!(
+        introductions::present(&path, at).unwrap().state,
+        IntroductionState::Pending
+    );
+    // Strict v4 fixture with a retained expired deadline. Policy::set would
+    // suppress this proposal while setting up the fixture, hiding a regression.
+    let mut fixture = document(&path);
+    fixture["personas"][ROOK_ID]["block"] =
+        serde_json::json!({"until_seconds": 1000, "until_nanos": 320});
+    fs::write(&path, serde_json::to_vec(&fixture).unwrap()).unwrap();
+    let original_intro = introductions::inspect(&path, at).unwrap();
+    assert_eq!(original_intro.state, IntroductionState::Pending);
+    assert!(original_intro.intent.is_some());
+    let mut view = inspect_contact_controls(&path).unwrap();
+    for (control, may_act) in [
+        (ContactControl::SetNickname(SyntheticNickname::Rowan), true),
+        (ContactControl::SetInterruption(true), true),
+        (ContactControl::SetPosting(false), false),
+        (ContactControl::SetPosting(true), true),
+    ] {
+        view = apply_contact_control(&path, &view, control, at).unwrap();
+        assert_eq!(
+            view.policy().unwrap().block,
+            PersonaBlock::Until(at - Duration::from_nanos(1))
+        );
+        assert_eq!(document(&path)["introduction"], fixture["introduction"]);
+        let intro = introductions::inspect(&path, at).unwrap();
+        assert_eq!(intro.state, IntroductionState::Pending);
+        assert_eq!(intro.intent.is_some(), may_act);
+    }
+}
+
+#[test]
+fn replacing_parent_at_the_same_canonical_path_invalidates_intent() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("store");
+    let path = parent.join("policy.json");
+    setup(&path);
+    let original = fs::read(&path).unwrap();
+    let displayed = inspect_contact_controls(&path).unwrap();
+    let moved = dir.path().join("moved");
+    fs::rename(&parent, &moved).unwrap();
+    fs::create_dir(&parent).unwrap();
+    fs::write(&path, &original).unwrap();
+    let error = apply_contact_control(
+        &path,
+        &displayed,
+        ContactControl::SetPosting(false),
+        UNIX_EPOCH,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::WouldBlock);
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(fs::read(moved.join("policy.json")).unwrap(), original);
+}
