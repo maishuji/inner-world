@@ -10,6 +10,7 @@ tests use temporary HOME/XDG directories and synthetic bytes only; they do not
 use providers, credentials, or corpus data.
 """
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -74,7 +75,22 @@ class CommunityFailures(unittest.TestCase):
             demo.mkdir()
             store = demo / STORE_NAME
             policy = demo / POLICY_NAME
-            policy.write_text('{"version":1,"personas":{"persona:synthetic-01":{"nickname":"Rook","admitted":true,"may_post":true,"may_interrupt":false,"block":"none"}}}', encoding="utf-8")
+            policy.write_text(json.dumps({
+                "version": 4,
+                "shared_interests": {"daily_rituals": True},
+                "personas": {"persona:synthetic-01": {
+                    "nickname": "Rook", "admitted": True, "may_post": True,
+                    "may_interrupt": False, "block": "none",
+                }},
+                "next_contact_id": 0,
+                "pending": [],
+                "introduction": {
+                    "proposal_id": "introduction:synthetic-rook-kit-01",
+                    "introducer": "persona:synthetic-01",
+                    "subject": "persona:synthetic-02", "terms_version": 1,
+                    "state": "NotOffered",
+                },
+            }), encoding="utf-8")
             original = b"not valid JSON\x00\xff\n"
             store.write_bytes(original)
 

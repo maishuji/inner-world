@@ -75,6 +75,88 @@ class CommunityScripted(unittest.TestCase):
         )).resolve()
         self.assertTrue(self.binary.is_file(), f"Build the normal binary first: {self.binary}")
 
+    def test_stale_interest_selection_requires_a_fresh_explicit_click(self):
+        with self._trial(daily_rituals=False) as (_, demo, policy, _, _, env):
+            with self._running(demo, env) as ui:
+                before = json.loads(policy.read_text(encoding="utf-8"))
+                self.assertFalse(before["shared_interests"]["daily_rituals"])
+                changed = dict(before)
+                changed["personas"] = dict(before["personas"])
+                changed["personas"]["persona:synthetic-01"] = dict(
+                    before["personas"]["persona:synthetic-01"]
+                )
+                changed["personas"]["persona:synthetic-01"]["may_interrupt"] = True
+                policy.write_text(json.dumps(changed), encoding="utf-8")
+                changed_bytes = policy.read_bytes()
+                self.assertTrue(ui.click("Autoriser les rituels du quotidien"))
+                ui.wait(lambda: ui.find_label("Impossible de confirmer l’autorisation"))
+                self.assertEqual(policy.read_bytes(), changed_bytes)
+                self.assertFalse(json.loads(changed_bytes)["shared_interests"]["daily_rituals"])
+                self.assertTrue(ui.click("Autoriser les rituels du quotidien"))
+                ui.wait(lambda: json.loads(policy.read_text(encoding="utf-8"))[
+                    "shared_interests"]["daily_rituals"] is True)
+                self.assertTrue(ui.find_label("Ouverture :"))
+
+    def test_legacy_v3_defaults_off_and_revocation_hides_without_rewriting_thread(self):
+        with self._trial(policy_version=3) as (_, demo, policy, store, _, env):
+            original_policy = policy.read_bytes()
+            with self._running(demo, env) as ui:
+                self.assertIsNone(ui.find_label("Ouverture :"))
+                self.assertFalse(store.exists(), "legacy v3 startup must not create a thread")
+                self.assertEqual(policy.read_bytes(), original_policy)
+                self.assertTrue(ui.click("Autoriser les rituels du quotidien"))
+                ui.wait(lambda: ui.find_label("Ouverture :"))
+                self.assertEqual(json.loads(policy.read_text())["version"], 4)
+                self.assertTrue(ui.click("Je ne suis pas d’accord"))
+                ui.wait(lambda: ui.find_label("Réponse choisie :"))
+                self.assertEqual(json.loads(store.read_text())["reply"], "disagree")
+
+            with self._running(demo, env) as ui:
+                self.assertTrue(ui.find_label("Réponse choisie :"))
+                self.assertTrue(ui.click(START))
+                ui.wait(lambda: ui.find_label(PENDING))
+                self.assertTrue(ui.click(SHOW))
+                ui.wait(lambda: ui.find("label", CONSTRUCTIVE))
+                saved_thread = store.read_bytes()
+                self.assertTrue(ui.click("Désactiver les rituels du quotidien"))
+                ui.wait(lambda: ui.find_label("Rituels désactivés"))
+                self.assertIsNone(ui.find_label("Ouverture :"))
+                self.assertIsNone(ui.find_label("Réponse choisie :"))
+                critique_hidden_after_revoke = ui.find("label", CONSTRUCTIVE) is None
+                self.assertEqual(store.read_bytes(), saved_thread)
+
+            with self._running(demo, env) as ui:
+                self.assertIsNone(ui.find_label("Ouverture :"))
+                self.assertIsNone(ui.find_label("Réponse choisie :"))
+                self.assertIsNone(ui.find("label", CONSTRUCTIVE))
+                self.assertEqual(store.read_bytes(), saved_thread)
+                self.assertTrue(ui.click("Autoriser les rituels du quotidien"))
+                ui.wait(lambda: ui.find_label("Ouverture :"))
+                self.assertTrue(ui.find_label("Réponse choisie :"))
+                self.assertEqual(store.read_bytes(), saved_thread)
+
+            self.assertTrue(
+                critique_hidden_after_revoke,
+                "revoking daily rituals must hide an already displayed scripted critique",
+            )
+
+    def test_stop_and_danger_guidance_remain_available_while_rituals_are_off(self):
+        with self._trial(daily_rituals=False) as (_, demo, policy, store, scenario, env):
+            with self._running(demo, env) as ui:
+                self.assertIsNone(ui.find_label("Ouverture :"))
+                self.assertFalse(store.exists())
+                self.assertTrue(ui.click(START))
+                ui.wait(lambda: ui.find_label("Réponse supprimée par la politique"))
+                self.assertTrue(ui.click(STOP))
+                ui.wait(lambda: ui.find_label("Essai arrêté"))
+                self.assertEqual(json.loads(scenario.read_text())["state"], "stopped")
+                self.assertTrue(ui.click(DANGER))
+                ui.wait(lambda: ui.find_label("Aide pratique affichée — aucune détection"))
+                self.assertIn(GUIDANCE, ui.text(ui.find("frame", WINDOW_TITLE)))
+                self.assertEqual(json.loads(scenario.read_text())["state"], "danger_help")
+                self.assertFalse(json.loads(policy.read_text())["shared_interests"]["daily_rituals"])
+                self.assertFalse(store.exists(), "safety guidance must not create a ritual thread")
+
     def test_idle_then_explicit_start_and_show_displays_constructive_reply(self):
         with self._trial() as (_, demo, _, _, scenario, env):
             with self._running(demo, env) as ui:
@@ -208,7 +290,7 @@ class CommunityScripted(unittest.TestCase):
         ui.wait(lambda: ui.find("dialog", NEW_TRIAL_TITLE) is None)
 
     @staticmethod
-    def _trial():
+    def _trial(daily_rituals=True, policy_version=4):
         class Trial:
             def __enter__(self):
                 self.temporary = tempfile.TemporaryDirectory(prefix="carnet-community-scripted-")
@@ -219,8 +301,8 @@ class CommunityScripted(unittest.TestCase):
                 for directory in (home, data, config, cache):
                     directory.mkdir()
                 policy = demo / POLICY_NAME
-                policy.write_text(json.dumps({
-                    "version": 3,
+                policy_value = {
+                    "version": policy_version,
                     "personas": {
                         "persona:synthetic-01": {
                             "nickname": "Rook", "admitted": True, "may_post": True,
@@ -236,7 +318,10 @@ class CommunityScripted(unittest.TestCase):
                         "terms_version": 1,
                         "state": "NotOffered",
                     },
-                }), encoding="utf-8")
+                }
+                if policy_version >= 4:
+                    policy_value["shared_interests"] = {"daily_rituals": daily_rituals}
+                policy.write_text(json.dumps(policy_value), encoding="utf-8")
                 env = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(data),
                            XDG_CONFIG_HOME=str(config), XDG_CACHE_HOME=str(cache), GTK_A11Y="atspi")
                 for name in ("CARNET_ECHO_LIVE_GUI", "CARNET_ECHO_NOTE", "CARNET_ECHO_THEME",

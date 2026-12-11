@@ -198,7 +198,7 @@ class CommunityDisclosure(unittest.TestCase):
         self.assertIn(GUIDANCE, ui.text(ui.find("frame", WINDOW_TITLE)))
 
     @contextmanager
-    def _trial(self):
+    def _trial(self, policy_version=4, daily_rituals=True):
         class Trial:
             def __enter__(self):
                 self.temporary = tempfile.TemporaryDirectory(prefix="carnet-community-disclosure-")
@@ -212,8 +212,8 @@ class CommunityDisclosure(unittest.TestCase):
                     directory.mkdir()
                 self.policy = self.demo / POLICY_NAME
                 self.store = self.demo / STORE_NAME
-                self.policy.write_text(json.dumps({
-                    "version": 3,
+                policy = {
+                    "version": policy_version,
                     "personas": {"persona:synthetic-01": {
                         "nickname": "Rook", "admitted": True, "may_post": True,
                         "may_interrupt": False, "block": "none",
@@ -226,7 +226,10 @@ class CommunityDisclosure(unittest.TestCase):
                         "subject": "persona:synthetic-02", "terms_version": 1,
                         "state": "NotOffered",
                     },
-                }), encoding="utf-8")
+                }
+                if policy_version >= 4:
+                    policy["shared_interests"] = {"daily_rituals": daily_rituals}
+                self.policy.write_text(json.dumps(policy), encoding="utf-8")
                 self.env = dict(os.environ, HOME=str(self.home),
                                 XDG_DATA_HOME=str(self.data),
                                 XDG_CONFIG_HOME=str(self.config),

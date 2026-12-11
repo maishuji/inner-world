@@ -28,6 +28,7 @@ REPLY = "Réponse choisie : I see it differently."
 STORE_NAME = "community-demo-thread.json"
 POLICY_NAME = "community-demo-permissions.json"
 ADMIT = "Admettre la persona simulée"
+ENABLE_RITUALS = "Autoriser les rituels du quotidien"
 BLOCK = "Bloquer la persona"
 UNBLOCK = "Débloquer la persona"
 WAIT_SECONDS = 10
@@ -136,6 +137,20 @@ class CommunityDemo(unittest.TestCase):
                             node = find("push button", control)
                             self.assertTrue(node is None or not self._is_sensitive(node), control)
                         self.assertTrue(admit.get_action_iface().do_action(0))
+                        wait_for(
+                            lambda: find(
+                                "label",
+                                "Persona simulée : Rook — publication autorisé ; interruption non autorisée.",
+                            ),
+                            process,
+                            diagnostics,
+                        )
+                        self.assertFalse(store.exists(), "admission alone must not create a thread")
+                        self.assertFalse(find("label", OPENING), "admission alone must leave rituals disabled")
+                        saved_policy = json.loads(policy_path.read_text(encoding="utf-8"))
+                        self.assertFalse(saved_policy["shared_interests"]["daily_rituals"])
+                        enable = wait_for(lambda: find("push button", ENABLE_RITUALS), process, diagnostics)
+                        self.assertTrue(enable.get_action_iface().do_action(0))
                     else:
                         wait_for(lambda: find("label", "Persona bloquée."), process, diagnostics)
                         self.assertFalse(find("label", OPENING))
