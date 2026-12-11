@@ -157,6 +157,143 @@ class CommunityScripted(unittest.TestCase):
                 self.assertFalse(json.loads(policy.read_text())["shared_interests"]["daily_rituals"])
                 self.assertFalse(store.exists(), "safety guidance must not create a ritual thread")
 
+    def test_contact_controls_persist_nickname_and_independent_permissions(self):
+        with self._trial() as (_, demo, policy, _, _, env):
+            with self._running(demo, env) as ui:
+                self.assertTrue(ui.click("Réglages de la persona"))
+                dialog = ui.wait(lambda: ui.find("dialog", "Réglages de la persona simulée"))
+                summary = ui.wait(lambda: next(
+                    (node for node in descendants(dialog)
+                     if node.get_role_name() == "label"
+                     and "persona:synthetic-01" in (node.get_name() or "")), None
+                ))
+                self.assertIn("Nom affiché : Rook", summary.get_name())
+                self.assertTrue(ui.click("Nom affiché : Rowan", within=dialog))
+                ui.wait(lambda: "Nom affiché : Rowan" in summary.get_name())
+                saved = json.loads(policy.read_text(encoding="utf-8"))
+                persona = saved["personas"]["persona:synthetic-01"]
+                self.assertEqual(persona["nickname"], "Rowan")
+                self.assertTrue(persona["may_post"])
+                self.assertFalse(persona["may_interrupt"])
+
+                self.assertTrue(ui.click("Désactiver la publication", within=dialog))
+                ui.wait(lambda: "Publication : désactivée" in summary.get_name())
+                persona = json.loads(policy.read_text(encoding="utf-8"))["personas"]["persona:synthetic-01"]
+                self.assertFalse(persona["may_post"])
+                self.assertFalse(persona["may_interrupt"])
+                self.assertTrue(ui.click("Autoriser l’interruption", within=dialog))
+                ui.wait(lambda: "Interruption : autorisée" in summary.get_name())
+                persona = json.loads(policy.read_text(encoding="utf-8"))["personas"]["persona:synthetic-01"]
+                self.assertFalse(persona["may_post"], "interruption must not grant posting")
+                self.assertTrue(persona["may_interrupt"])
+                self.assertTrue(ui.click("Autoriser la publication", within=dialog))
+                ui.wait(lambda: "Publication : autorisée" in summary.get_name())
+                self.assertTrue(ui.click("Désactiver l’interruption", within=dialog))
+                ui.wait(lambda: "Interruption : désactivée" in summary.get_name())
+                self.assertEqual(json.loads(policy.read_text(encoding="utf-8"))["personas"]["persona:synthetic-01"], {
+                    "nickname": "Rowan", "admitted": True, "may_post": True,
+                    "may_interrupt": False, "block": "none",
+                })
+
+            with self._running(demo, env) as ui:
+                self.assertTrue(ui.click("Réglages de la persona"))
+                dialog = ui.wait(lambda: ui.find("dialog", "Réglages de la persona simulée"))
+                summary = ui.wait(lambda: next(
+                    (node for node in descendants(dialog)
+                     if node.get_role_name() == "label"
+                     and "persona:synthetic-01" in (node.get_name() or "")), None
+                ))
+                text = summary.get_name()
+                self.assertIn("persona:synthetic-01", text)
+                self.assertIn("Nom affiché : Rowan", text)
+                self.assertIn("Publication : autorisée", text)
+                self.assertIn("Interruption : désactivée", text)
+
+    def test_timed_block_survives_restart_and_unblock_preserves_thread(self):
+        with self._trial() as (_, demo, policy, store, _, env):
+            with self._running(demo, env) as ui:
+                self.assertTrue(ui.click("Je ne suis pas d’accord"))
+                ui.wait(lambda: ui.find_label("Réponse choisie :"))
+                saved_thread = store.read_bytes()
+                self.assertTrue(ui.click("Réglages de la persona"))
+                dialog = ui.wait(lambda: ui.find("dialog", "Réglages de la persona simulée"))
+                started = time.time()
+                self.assertTrue(ui.click("Bloquer pendant 15 minutes", within=dialog))
+                ui.wait(lambda: ui.find_label("Persona bloquée."))
+                block = json.loads(policy.read_text(encoding="utf-8"))["personas"]["persona:synthetic-01"]["block"]
+                self.assertIsInstance(block, dict)
+                deadline = block["until_seconds"] + block["until_nanos"] / 1_000_000_000
+                self.assertGreaterEqual(deadline, started + 895)
+                self.assertLessEqual(deadline, time.time() + 905)
+                self.assertIn("Blocage : bloquée jusqu’au", ui.text(dialog))
+                self.assertEqual(store.read_bytes(), saved_thread, "blocking must not erase the supplied reply")
+
+            with self._running(demo, env) as ui:
+                ui.wait(lambda: ui.find_label("Persona bloquée."))
+                self.assertFalse(ui.find_label("Ouverture :"))
+                self.assertEqual(store.read_bytes(), saved_thread)
+                self.assertTrue(ui.click("Réglages de la persona"))
+                dialog = ui.wait(lambda: ui.find("dialog", "Réglages de la persona simulée"))
+                self.assertTrue(ui.click("Débloquer la persona", within=dialog))
+                ui.wait(lambda: ui.find_label("Ouverture :"))
+                self.assertEqual(json.loads(policy.read_text(encoding="utf-8"))["personas"]["persona:synthetic-01"]["block"], "none")
+                self.assertEqual(store.read_bytes(), saved_thread)
+                self.assertTrue(ui.find_label("Réponse choisie :"))
+
+    def test_contact_settings_reject_stale_de_admission_and_require_fresh_click(self):
+        with self._trial() as (_, demo, policy, _, _, env):
+            with self._running(demo, env) as ui:
+                self.assertTrue(ui.click("Réglages de la persona"))
+                dialog = ui.wait(lambda: ui.find("dialog", "Réglages de la persona simulée"))
+                original = json.loads(policy.read_text(encoding="utf-8"))
+                changed = json.loads(json.dumps(original))
+                changed["personas"]["persona:synthetic-01"]["admitted"] = False
+                changed["personas"]["persona:synthetic-01"]["nickname"] = "Kit"
+                policy.write_text(json.dumps(changed), encoding="utf-8")
+                de_admitted_bytes = policy.read_bytes()
+                self.assertTrue(ui.click("Nom affiché : Rowan", within=dialog))
+                ui.wait(lambda: ui.find_label("Action non confirmée"))
+                ui.wait(lambda: "Nom affiché : Kit" in ui.text(dialog))
+                self.assertEqual(policy.read_bytes(), de_admitted_bytes)
+                self.assertEqual(changed["pending"], [])
+                self.assertEqual(changed["introduction"]["state"], "NotOffered")
+
+                readmitted = json.loads(policy.read_text(encoding="utf-8"))
+                readmitted["personas"]["persona:synthetic-01"]["admitted"] = True
+                readmitted["personas"]["persona:synthetic-01"]["nickname"] = "Rook"
+                policy.write_text(json.dumps(readmitted), encoding="utf-8")
+                readmitted_bytes = policy.read_bytes()
+                self.assertTrue(ui.click("Nom affiché : Rowan", within=dialog))
+                ui.wait(lambda: any(
+                    node.get_role_name() == "label"
+                    and "persona:synthetic-01" in (node.get_name() or "")
+                    and "Nom affiché : Rook" in (node.get_name() or "")
+                    for node in descendants(dialog)
+                ))
+                self.assertEqual(policy.read_bytes(), readmitted_bytes)
+                self.assertTrue(ui.click("Nom affiché : Rowan", within=dialog))
+                ui.wait(lambda: json.loads(policy.read_text(encoding="utf-8"))[
+                    "personas"]["persona:synthetic-01"]["nickname"] == "Rowan")
+                final = json.loads(policy.read_text(encoding="utf-8"))
+                self.assertEqual(final["personas"]["persona:synthetic-01"]["nickname"], "Rowan")
+                self.assertEqual(final["pending"], [])
+                self.assertEqual(final["introduction"]["state"], "NotOffered")
+
+    def test_extreme_valid_deadline_is_rendered_without_crashing(self):
+        with self._trial() as (_, demo, policy, _, _, env):
+            saved = json.loads(policy.read_text(encoding="utf-8"))
+            saved["personas"]["persona:synthetic-01"]["block"] = {
+                "until_seconds": 9_000_000_000_000_000_000,
+                "until_nanos": 0,
+            }
+            policy.write_text(json.dumps(saved), encoding="utf-8")
+            with self._running(demo, env) as ui:
+                self.assertTrue(ui.click("Réglages de la persona"))
+                dialog = ui.wait(lambda: ui.find("dialog", "Réglages de la persona simulée"))
+                ui.wait(lambda: "date UTC hors plage représentable" in ui.text(dialog))
+                self.assertIsNone(ui.process.poll(), "rendering an extreme valid date must not crash")
+                self.assertEqual(json.loads(policy.read_text(encoding="utf-8")), saved)
+
     def test_idle_then_explicit_start_and_show_displays_constructive_reply(self):
         with self._trial() as (_, demo, _, _, scenario, env):
             with self._running(demo, env) as ui:

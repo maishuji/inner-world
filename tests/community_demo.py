@@ -169,8 +169,11 @@ class CommunityDemo(unittest.TestCase):
                     wait_for(lambda: find("label", OPENING), process, diagnostics)
                     policy_before_reset = policy_path.read_bytes()
 
+                    expected_nickname = "Rowan" if run == 2 else "Rook"
                     wait_for(
-                        lambda: find("label", "Persona simulée : Rook — publication autorisé ; interruption non autorisée."),
+                        lambda: next((node for node in descendants(app)
+                            if node.get_role_name() == "label"
+                            and f"Persona simulée : {expected_nickname}" in (node.get_name() or "")), None),
                         process,
                         diagnostics,
                     )
@@ -233,11 +236,24 @@ class CommunityDemo(unittest.TestCase):
                         blocked = wait_for(lambda: find("push button", BLOCK), process, diagnostics)
                         # Another window blocks before this stale Block control is clicked.
                         policy["personas"]["persona:synthetic-01"]["block"] = "indefinitely"
+                        policy["personas"]["persona:synthetic-01"]["nickname"] = "Rowan"
                         policy_path.write_text(json.dumps(policy), encoding="utf-8")
                         self.assertTrue(blocked.get_action_iface().do_action(0))
-                        wait_for(lambda: find("label", "Persona bloquée."), process, diagnostics)
+                        wait_for(
+                            lambda: next((node for node in descendants(app)
+                                if node.get_role_name() == "label"
+                                and "Action de blocage non confirmée" in (node.get_name() or "")), None),
+                            process,
+                            diagnostics,
+                        )
+                        wait_for(lambda: next((node for node in descendants(app)
+                            if node.get_role_name() == "label"
+                            and "Persona simulée : Rowan" in (node.get_name() or "")), None),
+                            process, diagnostics)
                         saved_policy = json.loads(policy_path.read_text(encoding="utf-8"))
-                        self.assertEqual(saved_policy["personas"]["persona:synthetic-01"]["block"], "indefinitely")
+                        saved_persona = saved_policy["personas"]["persona:synthetic-01"]
+                        self.assertEqual(saved_persona["block"], "indefinitely")
+                        self.assertEqual(saved_persona["nickname"], "Rowan", "stale main-window Block must not overwrite newer settings")
                     else:
                         wait_for(lambda: find("label", REPLY), process, diagnostics)
                         for button in buttons.values():
