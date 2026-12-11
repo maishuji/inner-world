@@ -143,7 +143,25 @@ fn policy_error(error: std::io::Error) -> String {
 }
 
 fn allowed(policy: &Policy) -> bool {
-    policy.allows_post(PERSONA_ID, SystemTime::now(), &ContactBlocks::default())
+    policy.allows_daily_rituals_thread(SystemTime::now(), &ContactBlocks::default())
+}
+
+fn change_interest(
+    policy_path: &Path,
+    displayed: &actions::InterestSelection,
+    enabled: bool,
+) -> std::io::Result<actions::InterestSelection> {
+    actions::set_daily_rituals_approval(policy_path, displayed, enabled)
+}
+
+fn interest_status(selection: Option<&actions::InterestSelection>) -> &'static str {
+    match selection {
+        Some(selection) if selection.enabled() => {
+            "Rituels du quotidien autorisés pour le fil synthétique."
+        }
+        Some(_) => "Rituels du quotidien désactivés ; le fil conservé reste fermé.",
+        None => "Politique indisponible : fil des rituels du quotidien fermé.",
+    }
 }
 
 /// Uses the cooperative atomic action boundary; no queue or provider is involved.
@@ -374,6 +392,13 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
             return;
         }
     };
+    let initial_interest = match actions::inspect_interest(&policy_path) {
+        Ok(selection) => Some(selection),
+        Err(error) => {
+            show_startup_error(app, &policy_error(error));
+            return;
+        }
+    };
     let initial_settings = initial_policy.get(PERSONA_ID).cloned();
     let initial_allowed = allowed(&initial_policy);
     let initial_thread = if initial_allowed {
@@ -405,6 +430,16 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
     store_path.set_selectable(true);
     store_path.set_wrap(true);
     store_path.set_xalign(0.0);
+    let interest_status_label = gtk::Label::new(Some(interest_status(initial_interest.as_ref())));
+    interest_status_label.set_wrap(true);
+    interest_status_label.set_xalign(0.0);
+    let interest_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let enable_interest = gtk::Button::with_label("Autoriser les rituels du quotidien");
+    let disable_interest = gtk::Button::with_label("Désactiver les rituels du quotidien");
+    interest_buttons.append(&enable_interest);
+    interest_buttons.append(&disable_interest);
+    layout.append(&interest_status_label);
+    layout.append(&interest_buttons);
     let persona = gtk::Label::new(None);
     persona.set_xalign(0.0);
     let opening = gtk::Label::new(None);
@@ -660,6 +695,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
 
     let state = Rc::new(RefCell::new(initial_thread));
     let settings = Rc::new(RefCell::new(initial_settings));
+    let interest = Rc::new(RefCell::new(initial_interest));
     let block_intent = Rc::new(std::cell::Cell::new(false));
     let displayed_intent: Rc<RefCell<Option<IntroductionIntent>>> = Rc::new(RefCell::new(None));
     let introduction_status_widget = introduction_status_label.clone();
@@ -691,6 +727,10 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let admit = admit.clone();
         let block = block.clone();
         let discard = discard.clone();
+        let interest = interest.clone();
+        let interest_status_label = interest_status_label.clone();
+        let enable_interest = enable_interest.clone();
+        let disable_interest = disable_interest.clone();
         let path = path.clone();
         let policy_path = policy_path.clone();
         move || {
@@ -711,8 +751,25 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                     introduction_consult_button.set_sensitive(false);
                 }
             }
-            match Policy::load(&policy_path) {
+            let ritual_enabled = match actions::inspect_interest(&policy_path) {
+                Ok(selection) => {
+                    let enabled = selection.enabled();
+                    interest_status_label.set_text(interest_status(Some(&selection)));
+                    enable_interest.set_sensitive(!enabled);
+                    disable_interest.set_sensitive(enabled);
+                    *interest.borrow_mut() = Some(selection);
+                    Some(enabled)
+                }
                 Err(error) => {
+                    *interest.borrow_mut() = None;
+                    interest_status_label.set_text(&policy_error(error));
+                    enable_interest.set_sensitive(false);
+                    disable_interest.set_sensitive(false);
+                    None
+                }
+            };
+            match (ritual_enabled, Policy::load(&policy_path)) {
+                (_, Err(error)) => {
                     *settings.borrow_mut() = None;
                     *state.borrow_mut() = None;
                     display_thread(
@@ -732,9 +789,9 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                     block.set_sensitive(false);
                     discard.set_sensitive(false);
                 }
-                Ok(policy) => {
+                (Some(ritual_enabled), Ok(policy)) => {
                     let current = policy.get(PERSONA_ID).cloned();
-                    let permitted = allowed(&policy);
+                    let permitted = ritual_enabled && allowed(&policy);
                     let blocked = current
                         .as_ref()
                         .is_some_and(|p| actively_blocked(p.block, SystemTime::now()));
@@ -762,6 +819,14 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                         blocked,
                         current.as_ref(),
                     );
+                    if !ritual_enabled {
+                        opening.set_text("");
+                        reply_label.set_text("");
+                        status.set_text("Rituels désactivés : le fil synthétique conservé est masqué. Réactivez explicitement pour le consulter.");
+                        replies
+                            .iter()
+                            .for_each(|button| button.set_sensitive(false));
+                    }
                     admit.set_visible(current.as_ref().is_none_or(|p| !p.admitted));
                     admit.set_sensitive(current.as_ref().is_none_or(|p| !p.admitted));
                     block.set_visible(current.as_ref().is_some_and(|p| p.admitted));
@@ -773,6 +838,25 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                     });
                     block.set_sensitive(current.as_ref().is_some_and(|p| p.admitted));
                     discard.set_sensitive(permitted && state.borrow().is_some());
+                }
+                (None, Ok(_)) => {
+                    *settings.borrow_mut() = None;
+                    *state.borrow_mut() = None;
+                    display_thread(
+                        None,
+                        &ThreadWidgets {
+                            persona: &persona,
+                            opening: &opening,
+                            reply_label: &reply_label,
+                            status: &status,
+                            replies: &replies,
+                        },
+                        false,
+                        None,
+                    );
+                    admit.set_sensitive(false);
+                    block.set_sensitive(false);
+                    discard.set_sensitive(false);
                 }
             }
         }
@@ -869,6 +953,27 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         });
     }
 
+    for (button, target) in [(&enable_interest, true), (&disable_interest, false)] {
+        let policy_path = policy_path.clone();
+        let displayed = interest.clone();
+        let status = interest_status_label.clone();
+        let refresh = refresh.clone();
+        button.connect_clicked(move |_| {
+            let selection = displayed.borrow_mut().take();
+            let Some(selection) = selection else {
+                refresh();
+                status.set_text("Politique indisponible : rechargez puis réessayez explicitement.");
+                return;
+            };
+            match change_interest(&policy_path, &selection, target) {
+                Ok(_) => refresh(),
+                Err(error) => {
+                    refresh();
+                    status.set_text(&format!("Autorisation non modifiée : {error}. L’état a été rechargé ; réessayez explicitement si vous le souhaitez."));
+                }
+            }
+        });
+    }
     {
         let policy_path = policy_path.clone();
         let status = status.clone();
@@ -1303,6 +1408,7 @@ mod tests {
             },
         );
         policy.save().expect("save explicit posting permission");
+        approve_daily_rituals(&paths.policy, true);
 
         let idle = scripted::inspect(&paths, SystemTime::now()).expect("inspect idle");
         let pending = scripted::apply(
@@ -1407,6 +1513,11 @@ mod tests {
         assert!(danger.persona_text.is_none());
     }
 
+    fn approve_daily_rituals(path: &Path, enabled: bool) -> actions::InterestSelection {
+        let displayed = actions::inspect_interest(path).unwrap();
+        actions::set_daily_rituals_approval(path, &displayed, enabled).unwrap()
+    }
+
     fn seeded(path: &Path, block: PersonaBlock) -> PersonaPolicy {
         let settings = PersonaPolicy {
             nickname: "Custom".into(),
@@ -1428,6 +1539,7 @@ mod tests {
         let policy_path = dir.path().join(POLICY_NAME);
         let thread_path = dir.path().join(STORE_NAME);
         admit_persona(&policy_path).unwrap();
+        approve_daily_rituals(&policy_path, true);
         let displayed = Policy::load(&policy_path)
             .unwrap()
             .get(PERSONA_ID)
@@ -1448,6 +1560,7 @@ mod tests {
         let path = dir.path().join(POLICY_NAME);
         let store = dir.path().join(STORE_NAME);
         admit_persona(&path).unwrap();
+        approve_daily_rituals(&path, true);
         let displayed = Policy::load(&path)
             .unwrap()
             .get(PERSONA_ID)
@@ -1494,12 +1607,13 @@ mod tests {
     }
 
     #[test]
-    fn new_admission_grants_post_only_and_reset_can_succeed() {
+    fn new_admission_grants_post_only_and_reset_can_succeed_after_explicit_approval() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(POLICY_NAME);
         admit_persona(&path).unwrap();
         let policy = Policy::load(&path).unwrap();
         let displayed = policy.get(PERSONA_ID).unwrap();
+        assert!(!allowed(&policy));
         assert_eq!(
             displayed,
             &PersonaPolicy {
@@ -1511,6 +1625,7 @@ mod tests {
             }
         );
         let store = dir.path().join(STORE_NAME);
+        approve_daily_rituals(&path, true);
         thread::open(&store).unwrap();
         thread::reply(&store, SuppliedReply::Agree).unwrap();
         assert!(permitted_reset(&path, &store, displayed)
@@ -1604,7 +1719,8 @@ mod tests {
             },
         );
         policy.save().expect("admit synthetic persona");
-        thread::open(&thread_path).expect("load the thread after admission, as the screen does");
+        approve_daily_rituals(&policy_path, true);
+        thread::open(&thread_path).expect("load the thread after explicit approval");
         button.emit_clicked();
         assert_eq!(
             state.borrow().as_ref().and_then(Thread::reply_text),
@@ -1614,6 +1730,73 @@ mod tests {
             thread::open(&thread_path).expect("persisted reply").reply,
             Some(SuppliedReply::Agree)
         );
+    }
+
+    #[test]
+    fn ritual_approval_targets_are_explicit_and_stale_displayed_selection_is_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let policy_path = directory.path().join(POLICY_NAME);
+        admit_persona(&policy_path).unwrap();
+        let displayed_off = actions::inspect_interest(&policy_path).unwrap();
+        assert!(!displayed_off.enabled());
+        let thread_path = directory.path().join(STORE_NAME);
+        assert_eq!(
+            actions::open(&policy_path, &thread_path, SystemTime::now())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        let displayed_on = change_interest(&policy_path, &displayed_off, true).unwrap();
+        assert!(displayed_on.enabled());
+        actions::open(&policy_path, &thread_path, SystemTime::now()).unwrap();
+        actions::reply(
+            &policy_path,
+            &thread_path,
+            SuppliedReply::Agree,
+            SystemTime::now(),
+        )
+        .unwrap();
+        let bytes = fs::read(&thread_path).unwrap();
+
+        let displayed_off_again = change_interest(&policy_path, &displayed_on, false).unwrap();
+        assert!(!displayed_off_again.enabled());
+        assert_eq!(fs::read(&thread_path).unwrap(), bytes);
+        assert_eq!(
+            actions::open(&policy_path, &thread_path, SystemTime::now())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        let reenabled = change_interest(&policy_path, &displayed_off_again, true).unwrap();
+        assert_eq!(
+            actions::open(&policy_path, &thread_path, SystemTime::now())
+                .unwrap()
+                .reply,
+            Some(SuppliedReply::Agree)
+        );
+        assert!(reenabled.enabled());
+
+        let stale = actions::inspect_interest(&policy_path).unwrap();
+        let mut policy = Policy::load(&policy_path).unwrap();
+        policy.set(
+            "unrelated",
+            PersonaPolicy {
+                nickname: "Other".into(),
+                admitted: false,
+                may_post: false,
+                may_interrupt: false,
+                block: PersonaBlock::None,
+            },
+        );
+        policy.save().unwrap();
+        assert_eq!(
+            change_interest(&policy_path, &stale, false)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(actions::inspect_interest(&policy_path).unwrap().enabled());
     }
 
     #[test]
@@ -1634,6 +1817,9 @@ mod tests {
         );
         policy.save().expect("persist admission");
         let policy = Policy::load(&path).expect("reload policy");
+        assert!(!allowed(&policy));
+        approve_daily_rituals(&path, true);
+        let policy = Policy::load(&path).expect("reload explicit ritual approval");
         assert!(allowed(&policy));
         assert!(!policy.allows_interruption(
             PERSONA_ID,
