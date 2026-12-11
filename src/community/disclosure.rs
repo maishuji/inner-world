@@ -208,6 +208,10 @@ mod tests {
                 block: PersonaBlock::None,
             },
         );
+        policy.set_interest_enabled(
+            crate::community::permissions::SharedInterest::DailyRituals,
+            true,
+        );
         policy.save().unwrap();
         actions::open(&paths.policy, &paths.thread, SystemTime::now()).unwrap();
         for outcome in [StubOutcome::Success, StubOutcome::Failure] {

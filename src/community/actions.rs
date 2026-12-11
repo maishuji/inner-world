@@ -14,11 +14,59 @@
 
 use super::storage::DirectoryLock;
 use super::{
-    permissions::{PersonaBlock, Policy},
+    permissions::{PersonaBlock, Policy, SharedInterest},
     thread::{self, SuppliedReply, Thread, ThreadError},
     ContactBlocks,
 };
 use std::{io, path::Path, time::SystemTime};
+
+/// Opaque exact policy snapshot and the approval value displayed to the owner.
+/// Obtain afresh at startup; never synthesize an implicit approval.
+#[derive(Debug)]
+pub struct InterestSelection {
+    snapshot: Option<Vec<u8>>,
+    path: std::path::PathBuf,
+    enabled: bool,
+}
+
+impl InterestSelection {
+    /// The explicit daily-rituals approval to display, not a posting grant.
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+}
+
+fn interest_selection(path: &Path, policy: &Policy) -> InterestSelection {
+    InterestSelection {
+        snapshot: policy.snapshot.clone(),
+        path: path.to_owned(),
+        enabled: policy.interest_enabled(SharedInterest::DailyRituals),
+    }
+}
+
+/// Inspect approval without creating directories, policy, thread or other state.
+pub fn inspect_interest(policy_path: &Path) -> io::Result<InterestSelection> {
+    let guard = DirectoryLock::acquire(policy_path)?;
+    let policy = Policy::load_locked(policy_path, &guard)?;
+    Ok(interest_selection(policy_path, &policy))
+}
+
+/// Save an explicit target only if the displayed exact policy snapshot is current.
+/// Stale intent (including deletion) is WouldBlock. No thread or rights are changed.
+pub fn set_daily_rituals_approval(
+    policy_path: &Path,
+    displayed: &InterestSelection,
+    enabled: bool,
+) -> io::Result<InterestSelection> {
+    let guard = DirectoryLock::acquire(policy_path)?;
+    let mut policy = Policy::load_locked(policy_path, &guard)?;
+    if displayed.path != policy_path || displayed.snapshot != policy.snapshot {
+        return Err(io::Error::from(io::ErrorKind::WouldBlock));
+    }
+    policy.set_interest_enabled(SharedInterest::DailyRituals, enabled);
+    policy.save_locked(&guard)?;
+    Ok(interest_selection(policy_path, &policy))
+}
 
 fn thread_error(error: ThreadError) -> io::Error {
     match error {
@@ -39,20 +87,20 @@ fn admitted<T>(
     let guard = DirectoryLock::acquire(policy_path)?;
     guard.check_pair(policy_path, thread_path)?;
     let policy = Policy::load_locked(policy_path, &guard)?;
-    if !policy.allows_post(thread::PERSONA_ID, at, &ContactBlocks::default()) {
+    if !policy.allows_daily_rituals_thread(at, &ContactBlocks::default()) {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
     operation(&policy, &guard)
 }
 
-/// Open or initialize the admitted fixed synthetic thread.
+/// Open or initialize the approved daily-rituals thread after fresh posting checks.
 pub fn open(policy_path: &Path, thread_path: &Path, at: SystemTime) -> io::Result<Thread> {
     admitted(policy_path, thread_path, at, |_, guard| {
         thread::open_locked(thread_path, guard).map_err(thread_error)
     })
 }
 
-/// Record one supplied reply after fresh admission.
+/// Record one supplied reply after fresh daily-rituals approval and posting checks.
 pub fn reply(
     policy_path: &Path,
     thread_path: &Path,
@@ -112,6 +160,36 @@ mod tests {
         fs,
         time::{Duration, UNIX_EPOCH},
     };
+
+    #[test]
+    fn interest_selection_uses_existing_directory_guard_and_rejects_unsafe_targets() {
+        let (dir, policy, _) = setup();
+        let selection = inspect_interest(&policy).unwrap();
+        let bytes = fs::read(&policy).unwrap();
+        let guard = DirectoryLock::acquire(&policy).unwrap();
+        assert_eq!(kind(inspect_interest(&policy)), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            kind(set_daily_rituals_approval(&policy, &selection, false)),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(fs::read(&policy).unwrap(), bytes);
+        drop(guard);
+        let alias = dir.path().join("alias.json");
+        std::os::unix::fs::symlink(&policy, &alias).unwrap();
+        assert_eq!(kind(inspect_interest(&alias)), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            kind(set_daily_rituals_approval(&alias, &selection, true)),
+            io::ErrorKind::InvalidInput
+        );
+        let other = dir.path().join("other.json");
+        fs::write(&other, &bytes).unwrap();
+        assert_eq!(
+            kind(set_daily_rituals_approval(&other, &selection, false)),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(fs::read(&policy).unwrap(), bytes);
+        assert_eq!(fs::read(&other).unwrap(), bytes);
+    }
 
     #[test]
     fn replacement_failure_keeps_cancelled_scenario_and_old_thread_retry_never_rearms() {
@@ -206,6 +284,10 @@ mod tests {
                 may_interrupt: false,
                 block,
             },
+        );
+        policy.set_interest_enabled(
+            crate::community::permissions::SharedInterest::DailyRituals,
+            true,
         );
         policy.save().unwrap();
     }

@@ -427,6 +427,7 @@ mod tests {
             serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         value["version"] = 2.into();
         value.as_object_mut().unwrap().remove("introduction");
+        value.as_object_mut().unwrap().remove("shared_interests");
         value["personas"][id] = serde_json::json!({"nickname": settings.nickname,
         "admitted": settings.admitted, "may_post": settings.may_post,
         "may_interrupt": settings.may_interrupt, "block": match settings.block {
@@ -598,8 +599,11 @@ mod tests {
     #[test]
     fn strict_v3_introduction_rejects_invalid_shapes_fields_and_fixed_terms_preserving_bytes() {
         let (_dir, path) = store();
-        let valid = String::from_utf8(fs::read(&path).unwrap()).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&valid).unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        value["version"] = 3.into();
+        value.as_object_mut().unwrap().remove("shared_interests");
+        let valid = value.to_string();
         let mut cases = vec!["[]".to_owned()];
         for field in [
             "introduction",
@@ -810,6 +814,7 @@ mod tests {
                 serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             value["version"] = version.into();
             value.as_object_mut().unwrap().remove("introduction");
+            value.as_object_mut().unwrap().remove("shared_interests");
             if version == 1 {
                 value.as_object_mut().unwrap().remove("next_contact_id");
                 value.as_object_mut().unwrap().remove("pending");
@@ -825,7 +830,7 @@ mod tests {
             decide(&path, &token, IntroductionDecision::Accept, UNIX_EPOCH).unwrap();
             let saved: serde_json::Value =
                 serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            assert_eq!(saved["version"], 3);
+            assert_eq!(saved["version"], 4);
             if version == 2 {
                 assert_eq!(saved["pending"], value["pending"]);
                 assert_eq!(saved["next_contact_id"], value["next_contact_id"]);

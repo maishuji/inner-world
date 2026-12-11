@@ -16,7 +16,14 @@ use std::{
     time::SystemTime,
 };
 
-const VERSION: u64 = 3;
+const VERSION: u64 = 4;
+
+/// A recipient-approved shared topic, independent of persona rights.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharedInterest {
+    /// The fixed COM-02 daily-rituals thread.
+    DailyRituals,
+}
 
 /// A persisted temporary or indefinite block for one persona.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,13 +57,14 @@ pub struct Policy {
     path: PathBuf,
     pub(crate) snapshot: Option<Vec<u8>>,
     pub(crate) introduction: super::introductions::IntroductionState,
+    daily_rituals: bool,
     personas: BTreeMap<String, PersonaPolicy>,
     pub(crate) next_contact_id: u64,
     pub(crate) pending: Vec<super::queue::TakenSyntheticContact>,
 }
 
 impl Policy {
-    /// Load a strict version-1, version-2 or version-3 policy; a missing file is an empty, deny-by-default policy.
+    /// Load a strict version-1 through version-4 policy; a missing file is an empty, deny-by-default policy.
     pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
         storage::create_policy_parent(path)?;
@@ -67,27 +75,49 @@ impl Policy {
     pub(crate) fn load_locked(path: &Path, guard: &DirectoryLock) -> io::Result<Self> {
         guard.check(path)?;
         let path = path.to_owned();
-        let (snapshot, (personas, next_contact_id, pending, introduction)) = match fs::read(&path) {
-            Ok(bytes) => (Some(bytes.clone()), decode(&bytes)?),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (
-                None,
-                (
-                    BTreeMap::new(),
-                    0,
-                    Vec::new(),
-                    super::introductions::IntroductionState::NotOffered,
+        let (snapshot, (personas, next_contact_id, pending, introduction, daily_rituals)) =
+            match fs::read(&path) {
+                Ok(bytes) => (Some(bytes.clone()), decode(&bytes)?),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (
+                    None,
+                    (
+                        BTreeMap::new(),
+                        0,
+                        Vec::new(),
+                        super::introductions::IntroductionState::NotOffered,
+                        false,
+                    ),
                 ),
-            ),
-            Err(error) => return Err(error),
-        };
+                Err(error) => return Err(error),
+            };
         Ok(Self {
             path,
+            daily_rituals,
             snapshot,
             introduction,
             personas,
             next_contact_id,
             pending,
         })
+    }
+
+    /// Return explicit approval for a shared interest; legacy policies default off.
+    pub fn interest_enabled(&self, interest: SharedInterest) -> bool {
+        match interest {
+            SharedInterest::DailyRituals => self.daily_rituals,
+        }
+    }
+
+    /// Set explicit approval without changing persona rights, introductions or contacts.
+    pub fn set_interest_enabled(&mut self, interest: SharedInterest, enabled: bool) {
+        match interest {
+            SharedInterest::DailyRituals => self.daily_rituals = enabled,
+        }
+    }
+
+    /// Evaluate daily-rituals approval together with Rook's existing posting checks.
+    pub fn allows_daily_rituals_thread(&self, at: SystemTime, blocks: &ContactBlocks) -> bool {
+        self.daily_rituals && self.allows_post(super::thread::PERSONA_ID, at, blocks)
     }
 
     /// Replace one stable persona's settings without changing its identity.
@@ -141,6 +171,7 @@ impl Policy {
             self.next_contact_id,
             &self.pending,
             self.introduction,
+            self.daily_rituals,
         )?;
         let current = match fs::read(&self.path) {
             Ok(bytes) => Some(bytes),
@@ -252,6 +283,7 @@ fn encode(
     next_contact_id: u64,
     pending: &[super::queue::TakenSyntheticContact],
     introduction: super::introductions::IntroductionState,
+    daily_rituals: bool,
 ) -> io::Result<Vec<u8>> {
     let mut records = Map::new();
     for (id, p) in personas {
@@ -273,7 +305,7 @@ fn encode(
         record.insert("block".into(), block);
         records.insert(id.clone(), Value::Object(record));
     }
-    serde_json::to_vec(&serde_json::json!({"version": VERSION, "personas": records, "next_contact_id": next_contact_id, "pending": pending, "introduction": super::introductions::IntroductionRecord::new(introduction)}))
+    serde_json::to_vec(&serde_json::json!({"version": VERSION, "shared_interests": {"daily_rituals": daily_rituals}, "personas": records, "next_contact_id": next_contact_id, "pending": pending, "introduction": super::introductions::IntroductionRecord::new(introduction)}))
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
@@ -308,8 +340,29 @@ struct IntroductionPolicyDocument {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SharedInterests {
+    daily_rituals: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InterestPolicyDocument {
+    version: u64,
+    #[serde(deserialize_with = "deserialize_personas")]
+    personas: BTreeMap<String, PersonaRecord>,
+    next_contact_id: u64,
+    pending: Vec<super::queue::TakenSyntheticContact>,
+    #[serde(deserialize_with = "deserialize_object")]
+    introduction: super::introductions::IntroductionRecord,
+    #[serde(deserialize_with = "deserialize_object")]
+    shared_interests: SharedInterests,
+}
+
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum PolicyDocument {
+    Interest(#[serde(deserialize_with = "deserialize_object")] InterestPolicyDocument),
     Introduction(#[serde(deserialize_with = "deserialize_object")] IntroductionPolicyDocument),
     Queue(#[serde(deserialize_with = "deserialize_object")] QueuePolicyDocument),
     Legacy(#[serde(deserialize_with = "deserialize_object")] LegacyPolicyDocument),
@@ -320,6 +373,7 @@ type DecodedPolicy = (
     u64,
     Vec<super::queue::TakenSyntheticContact>,
     super::introductions::IntroductionState,
+    bool,
 );
 
 struct PersonaRecord {
@@ -417,23 +471,39 @@ fn decode(bytes: &[u8]) -> io::Result<DecodedPolicy> {
     let document: PolicyDocument = serde_json::from_slice(bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     use super::introductions::IntroductionState;
-    let (personas, next_contact_id, pending, introduction) = match document {
-        PolicyDocument::Legacy(doc) if doc.version == 1 => {
-            (doc.personas, 0, Vec::new(), IntroductionState::NotOffered)
-        }
+    let (personas, next_contact_id, pending, introduction, daily_rituals) = match document {
+        PolicyDocument::Legacy(doc) if doc.version == 1 => (
+            doc.personas,
+            0,
+            Vec::new(),
+            IntroductionState::NotOffered,
+            false,
+        ),
         PolicyDocument::Queue(doc) if doc.version == 2 => (
             doc.personas,
             doc.next_contact_id,
             doc.pending,
             IntroductionState::NotOffered,
+            false,
         ),
-        PolicyDocument::Introduction(doc) if doc.version == VERSION => {
+        PolicyDocument::Introduction(doc) if doc.version == 3 => {
             doc.introduction.validate()?;
             (
                 doc.personas,
                 doc.next_contact_id,
                 doc.pending,
                 doc.introduction.state,
+                false,
+            )
+        }
+        PolicyDocument::Interest(doc) if doc.version == VERSION => {
+            doc.introduction.validate()?;
+            (
+                doc.personas,
+                doc.next_contact_id,
+                doc.pending,
+                doc.introduction.state,
+                doc.shared_interests.daily_rituals,
             )
         }
         _ => return Err(invalid("unsupported policy version")),
@@ -478,7 +548,13 @@ fn decode(bytes: &[u8]) -> io::Result<DecodedPolicy> {
             ))
         })
         .collect::<io::Result<_>>()?;
-    Ok((personas, next_contact_id, pending, introduction))
+    Ok((
+        personas,
+        next_contact_id,
+        pending,
+        introduction,
+        daily_rituals,
+    ))
 }
 
 #[cfg(test)]
@@ -506,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn successful_save_migrates_to_v3_retaining_the_ledger() {
+    fn successful_save_migrates_to_v4_retaining_the_ledger() {
         let (_dir, path) = temp_store();
         let bytes = br#"{"version":2,"personas":{},"next_contact_id":7,"pending":[]}"#;
         fs::write(&path, bytes).unwrap();
@@ -514,7 +590,7 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), bytes);
         policy.save().unwrap();
         let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved["version"], 3);
+        assert_eq!(saved["version"], 4);
         assert_eq!(saved["next_contact_id"], 7);
         assert_eq!(saved["pending"], serde_json::json!([]));
         assert_eq!(saved["introduction"]["state"], "NotOffered");

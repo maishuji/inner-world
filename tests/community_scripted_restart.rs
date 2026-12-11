@@ -26,6 +26,10 @@ fn rights(p: &ScenarioPaths, post: bool) {
             block: PersonaBlock::None,
         },
     );
+    policy.set_interest_enabled(
+        carnet_echo::community::permissions::SharedInterest::DailyRituals,
+        true,
+    );
     policy.save().unwrap();
 }
 fn command(p: &ScenarioPaths, c: ScenarioCommand) -> ScenarioView {
@@ -106,6 +110,14 @@ fn stale_stop_and_danger_cancel_without_posting_rights() {
         command(&p, ScenarioCommand::Stop).status,
         ScenarioStatus::DangerHelp
     );
+    assert_eq!(
+        restart_trial(&p, &danger.revision, UNIX_EPOCH)
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    rights(&p, true);
     let restart = restart_trial(&p, &danger.revision, UNIX_EPOCH).unwrap();
     assert_eq!(restart.trial, 1);
     assert_eq!(restart.status, ScenarioStatus::Idle);

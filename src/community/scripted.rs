@@ -124,7 +124,7 @@ fn load(
     Ok((policy, revision, r))
 }
 fn allowed(policy: &Policy, at: SystemTime) -> bool {
-    policy.allows_post(thread::PERSONA_ID, at, &ContactBlocks::default())
+    policy.allows_daily_rituals_thread(at, &ContactBlocks::default())
 }
 fn view(revision: ScenarioRevision, r: &Record, policy: &Policy, at: SystemTime) -> ScenarioView {
     ScenarioView { revision, trial: r.trial, status: r.state,
@@ -205,7 +205,7 @@ pub fn restart_trial(
     if *revision != current {
         return Err(io::Error::from(io::ErrorKind::WouldBlock));
     }
-    if matches!(r.state, ScenarioStatus::Idle | ScenarioStatus::Pending) {
+    if !allowed(&policy, at) || matches!(r.state, ScenarioStatus::Idle | ScenarioStatus::Pending) {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
     r.trial = r.trial.checked_add(1).ok_or_else(invalid)?;
