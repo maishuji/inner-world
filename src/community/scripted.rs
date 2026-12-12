@@ -209,47 +209,68 @@ fn apply_with(
     }
     let encoded = serde_json::to_vec(&r).map_err(|_| invalid())?;
     if safety {
-        // The sidecar is shared by custom fixtures too. Their selected policy
-        // must not bypass cancellation in the authoritative sibling policy.
-        let authority = paths.scenario.with_file_name(DAILY_RITUALS_POLICY_BASENAME);
-        let mut sibling;
-        let queue_policy = if paths.policy.file_name() == authority.file_name() {
-            &mut policy
-        } else {
-            guard.check_pair(&authority, &paths.policy)?;
-            guard.check_pair(&authority, &paths.thread)?;
-            guard.check_pair(&authority, &paths.scenario)?;
-            sibling = Policy::load_locked(&authority, &guard)?;
-            &mut sibling
-        };
-        if queue::daily_rituals_id(queue_policy).is_some() {
-            queue::cancel_daily_rituals(queue_policy);
-            save_policy(queue_policy, &guard)?;
-        }
+        cancel_marked_post(paths, &guard, &mut policy, save_policy)?;
     }
     replace_scenario(paths, &guard, &encoded)?;
     current.0[1] = Some(encoded);
     Ok(view(current, &r, &policy, at))
 }
+// The shared sidecar can be reached through a custom fixture. Only the
+// authoritative sibling owns this marked post, regardless of selected policy.
+fn cancel_marked_post(
+    paths: &ScenarioPaths,
+    guard: &DirectoryLock,
+    policy: &mut Policy,
+    save_policy: impl FnOnce(&mut Policy, &DirectoryLock) -> io::Result<()>,
+) -> io::Result<()> {
+    let authority = paths.scenario.with_file_name(DAILY_RITUALS_POLICY_BASENAME);
+    let mut sibling;
+    let queue_policy = if paths.policy.file_name() == authority.file_name() {
+        policy
+    } else {
+        guard.check_pair(&authority, &paths.policy)?;
+        guard.check_pair(&authority, &paths.thread)?;
+        guard.check_pair(&authority, &paths.scenario)?;
+        sibling = Policy::load_locked(&authority, guard)?;
+        &mut sibling
+    };
+    if queue::daily_rituals_id(queue_policy).is_some() {
+        queue::cancel_daily_rituals(queue_policy);
+        save_policy(queue_policy, guard)?;
+    }
+    Ok(())
+}
+
 /// Explicitly confirm a new idle trial; no content is generated or rearmed automatically.
+/// Leaving Stop or Danger first persists cancellation of any residual marked
+/// post. A policy save error leaves the sidecar terminal (even if the post was
+/// already consumed); an Idle write error does not undo that cancellation.
 pub fn restart_trial(
     paths: &ScenarioPaths,
     revision: &ScenarioRevision,
     at: SystemTime,
 ) -> io::Result<ScenarioView> {
     let guard = DirectoryLock::acquire(&paths.policy)?;
-    let (policy, current, mut r) = load(paths, &guard)?;
+    let (mut policy, mut current, mut r) = load(paths, &guard)?;
     if *revision != current {
         return Err(io::Error::from(io::ErrorKind::WouldBlock));
     }
     if !allowed(&policy, at) || matches!(r.state, ScenarioStatus::Idle | ScenarioStatus::Pending) {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
+    let was_stopped = matches!(
+        r.state,
+        ScenarioStatus::Stopped | ScenarioStatus::DangerHelp
+    );
     r.trial = r.trial.checked_add(1).ok_or_else(invalid)?;
     r.state = ScenarioStatus::Idle;
-    save(paths, &guard, &r)?;
-    let (_, rev, _) = load(paths, &guard)?;
-    Ok(view(rev, &r, &policy, at))
+    let encoded = serde_json::to_vec(&r).map_err(|_| invalid())?;
+    if was_stopped {
+        cancel_marked_post(paths, &guard, &mut policy, Policy::save_locked)?;
+    }
+    replace(paths, &guard, &encoded)?;
+    current.0[1] = Some(encoded);
+    Ok(view(current, &r, &policy, at))
 }
 
 // Called only with the action's existing guard; validate everything before any write.
