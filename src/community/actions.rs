@@ -15,6 +15,8 @@
 use super::storage::{self, DirectoryLock};
 use super::{
     permissions::{PersonaBlock, PersonaPolicy, Policy, SharedInterest},
+    queue::{self, ContactRight, Purpose, SyntheticContact},
+    scripted::{self, ScenarioPaths, ScenarioStatus},
     thread::{self, SuppliedReply, Thread, ThreadError},
     ContactBlocks,
 };
@@ -99,6 +101,147 @@ fn admitted<T>(
     operation(&policy, &guard)
 }
 
+/// The only thread basename accepted by queued daily-rituals actions.
+pub const DAILY_RITUALS_THREAD_BASENAME: &str = "community-demo-thread.json";
+
+/// The result of attempting an exact-ID delivery to the fixed thread.
+#[derive(Debug)]
+pub enum DailyRitualsDeliveryOutcome {
+    /// The marked item was consumed and its post appended.
+    Delivered(Thread),
+    /// The marked item was consumed without appending because current checks denied it.
+    Suppressed,
+    /// The ID is not a pending daily-rituals post (generic IDs never qualify).
+    NotPending,
+    /// The item was consumed, but the thread replacement failed. Do not retry the ID.
+    ConsumedNotDelivered(io::Error),
+}
+
+fn is_daily_rituals_target(path: &Path) -> bool {
+    path.file_name() == Some(DAILY_RITUALS_THREAD_BASENAME.as_ref())
+}
+
+fn delivery_inputs(
+    policy_path: &Path,
+    thread_path: &Path,
+    guard: &DirectoryLock,
+) -> io::Result<(Policy, Vec<u8>, Thread, bool)> {
+    if !is_daily_rituals_target(thread_path) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    guard.check_pair(policy_path, thread_path)?;
+    let policy = Policy::load_locked(policy_path, guard)?;
+    let bytes = fs::read(thread_path)?;
+    let thread = thread::decode(&bytes).map_err(thread_error)?;
+    let paths = ScenarioPaths {
+        policy: policy_path.to_owned(),
+        thread: thread_path.to_owned(),
+        scenario: thread_path.with_file_name("community-scripted.json"),
+    };
+    // Use only the persisted safety state, not the disclosure helper's wall-clock
+    // admission projection. Delivery evaluates policy at the caller's supplied time.
+    let (view, _) = scripted::disclosure_snapshot(&paths, guard)?;
+    let safe = !matches!(
+        view.status,
+        ScenarioStatus::Stopped | ScenarioStatus::DangerHelp
+    );
+    Ok((policy, bytes, thread, safe))
+}
+
+/// Inspect the pending fixed post ID without creating or changing any state.
+pub fn inspect_daily_rituals_post(policy_path: &Path) -> io::Result<Option<u64>> {
+    let guard = DirectoryLock::acquire(policy_path)?;
+    let policy = Policy::load_locked(policy_path, &guard)?;
+    Ok(queue::daily_rituals_id(&policy))
+}
+
+/// Queue one fixed Rook post for an existing, empty daily-rituals slot.
+/// Does not open a thread or deliver a post. `AlreadyExists` means the slot
+/// is filled or there is already a marked item pending.
+pub fn enqueue_daily_rituals_post(
+    policy_path: &Path,
+    thread_path: &Path,
+    at: SystemTime,
+) -> io::Result<u64> {
+    let guard = DirectoryLock::acquire(policy_path)?;
+    let (mut policy, _, thread, safe) = delivery_inputs(policy_path, thread_path, &guard)?;
+    if !safe || !policy.allows_daily_rituals_thread(at, &ContactBlocks::default()) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    if thread.follow_up().is_some() || queue::daily_rituals_id(&policy).is_some() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    let id = queue::push(
+        &mut policy,
+        SyntheticContact::Direct {
+            sender: thread::PERSONA_ID.into(),
+        },
+        ContactRight::Post,
+        Purpose::DailyRitualsPost,
+    )?;
+    policy.save_locked(&guard)?;
+    Ok(id)
+}
+
+/// Attempt only the specified marked post under the shared directory lock.
+/// Policy save errors never append; a save error after replacement may already
+/// have consumed the ID. This is not a two-file power-loss transaction.
+/// An occupied slot returns `AlreadyExists` without consuming a matching item.
+pub fn deliver_daily_rituals_post(
+    policy_path: &Path,
+    thread_path: &Path,
+    id: u64,
+    at: SystemTime,
+) -> io::Result<DailyRitualsDeliveryOutcome> {
+    deliver_with(
+        policy_path,
+        thread_path,
+        id,
+        at,
+        Policy::save_locked,
+        |path, old, bytes, guard| {
+            thread::replace_snapshot(path, Some(old), bytes, guard).map_err(thread_error)
+        },
+    )
+}
+
+fn deliver_with(
+    policy_path: &Path,
+    thread_path: &Path,
+    id: u64,
+    at: SystemTime,
+    save: impl FnOnce(&mut Policy, &DirectoryLock) -> io::Result<()>,
+    replace: impl FnOnce(&Path, &[u8], &[u8], &DirectoryLock) -> io::Result<()>,
+) -> io::Result<DailyRitualsDeliveryOutcome> {
+    use DailyRitualsDeliveryOutcome::*;
+    let guard = DirectoryLock::acquire(policy_path)?;
+    let (mut policy, old, mut thread, safe) = delivery_inputs(policy_path, thread_path, &guard)?;
+    let Some(index) = policy
+        .pending
+        .iter()
+        .position(|item| item.record.id == id && item.purpose == Purpose::DailyRitualsPost)
+    else {
+        return Ok(NotPending);
+    };
+    if thread.follow_up().is_some() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    let eligible = safe && policy.allows_daily_rituals_thread(at, &ContactBlocks::default());
+    let bytes = eligible
+        .then(|| thread.prepare_follow_up(id))
+        .transpose()
+        .map_err(thread_error)?;
+    policy.pending.remove(index);
+    save(&mut policy, &guard)?;
+    Ok(match bytes {
+        None => Suppressed,
+        Some(bytes) => match replace(thread_path, &old, &bytes, &guard) {
+            Ok(()) => Delivered(thread),
+            Err(error) => ConsumedNotDelivered(error),
+        },
+    })
+}
+
 /// Open or initialize the approved daily-rituals thread after fresh posting checks.
 pub fn open(policy_path: &Path, thread_path: &Path, at: SystemTime) -> io::Result<Thread> {
     admitted(policy_path, thread_path, at, |_, guard| {
@@ -121,7 +264,8 @@ pub fn reply(
 /// Replace the validated fixture, retaining policy and requiring the displayed block.
 /// If present, the fixed sibling `community-scripted.json` is validated and cancelled
 /// under the same lock first. Danger help is preserved. This is not a two-file
-/// transaction: cancellation can persist even if the later thread replacement fails.
+/// transaction: scenario and queued-post cancellations can persist even if the
+/// later policy save or thread replacement fails.
 pub fn reset(
     policy_path: &Path,
     thread_path: &Path,
@@ -153,7 +297,25 @@ fn reset_with_replacement(
         {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
-        super::scripted::cancel_for_reset(policy_path, thread_path, guard)?;
+        let mut pending =
+            if is_daily_rituals_target(thread_path) && queue::daily_rituals_id(policy).is_some() {
+                // Validate before cancelling; reset still permits an absent fixture.
+                match fs::read(thread_path) {
+                    Ok(bytes) => {
+                        thread::decode(&bytes).map_err(thread_error)?;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+                Some(Policy::load_locked(policy_path, guard)?)
+            } else {
+                None
+            };
+        scripted::cancel_for_reset(policy_path, thread_path, guard)?;
+        if let Some(policy) = &mut pending {
+            queue::cancel_daily_rituals(policy);
+            policy.save_locked(guard)?;
+        }
         replace(thread_path, guard)
     })
 }
@@ -322,6 +484,130 @@ mod tests {
         fs,
         time::{Duration, UNIX_EPOCH},
     };
+
+    #[test]
+    fn held_lock_and_failed_reset_preserve_thread_without_rearming_cancelled_post() {
+        let (_dir, policy, path) = setup();
+        let path = path.with_file_name(DAILY_RITUALS_THREAD_BASENAME);
+        open(&policy, &path, UNIX_EPOCH).unwrap();
+        let id = enqueue_daily_rituals_post(&policy, &path, UNIX_EPOCH).unwrap();
+        let old = fs::read(&path).unwrap();
+        let old_policy = fs::read(&policy).unwrap();
+        let guard = DirectoryLock::acquire(&policy).unwrap();
+        assert_eq!(
+            kind(enqueue_daily_rituals_post(&policy, &path, UNIX_EPOCH)),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            kind(deliver_daily_rituals_post(&policy, &path, id, UNIX_EPOCH)),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(fs::read(&path).unwrap(), old);
+        assert_eq!(fs::read(&policy).unwrap(), old_policy);
+        drop(guard);
+        let error = reset_with_replacement(
+            &policy,
+            &path,
+            PersonaBlock::None,
+            UNIX_EPOCH,
+            |_, guard| {
+                assert_eq!(
+                    queue::daily_rituals_id(&Policy::load_locked(&policy, guard)?),
+                    None
+                );
+                Err(io::Error::other("injected reset failure"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "injected reset failure");
+        assert_eq!(fs::read(&path).unwrap(), old);
+        assert!(matches!(
+            deliver_daily_rituals_post(&policy, &path, id, UNIX_EPOCH).unwrap(),
+            DailyRitualsDeliveryOutcome::NotPending
+        ));
+    }
+
+    #[test]
+    fn delivery_write_failures_preserve_order_and_never_replay_consumed_ids() {
+        for phase in ["before save", "after save", "thread replacement"] {
+            let (_dir, policy, path) = setup();
+            let path = path.with_file_name(DAILY_RITUALS_THREAD_BASENAME);
+            open(&policy, &path, UNIX_EPOCH).unwrap();
+            let id = enqueue_daily_rituals_post(&policy, &path, UNIX_EPOCH).unwrap();
+            let old = fs::read(&path).unwrap();
+            let old_policy = fs::read(&policy).unwrap();
+            let injected = || io::Error::other(phase);
+            let result = deliver_with(
+                &policy,
+                &path,
+                id,
+                UNIX_EPOCH,
+                |policy, guard| {
+                    assert_eq!(
+                        kind(DirectoryLock::acquire(&path)),
+                        io::ErrorKind::WouldBlock
+                    );
+                    assert_eq!(fs::read(&path)?, old);
+                    if phase == "before save" {
+                        return Err(injected());
+                    }
+                    policy.save_locked(guard)?;
+                    if phase == "after save" {
+                        return Err(injected());
+                    }
+                    Ok(())
+                },
+                |path, snapshot, replacement, guard| {
+                    assert_eq!(phase, "thread replacement");
+                    assert_eq!(
+                        kind(DirectoryLock::acquire(path)),
+                        io::ErrorKind::WouldBlock
+                    );
+                    assert_eq!(snapshot, old);
+                    assert_eq!(
+                        thread::decode(replacement)
+                            .unwrap()
+                            .follow_up()
+                            .unwrap()
+                            .queue_id(),
+                        id
+                    );
+                    assert_eq!(
+                        queue::daily_rituals_id(&Policy::load_locked(&policy, guard)?),
+                        None
+                    );
+                    Err(injected())
+                },
+            );
+            assert_eq!(fs::read(&path).unwrap(), old);
+            if phase == "before save" {
+                assert_eq!(result.unwrap_err().to_string(), phase);
+                assert_eq!(fs::read(&policy).unwrap(), old_policy);
+                assert_eq!(inspect_daily_rituals_post(&policy).unwrap(), Some(id));
+                assert!(matches!(
+                    deliver_daily_rituals_post(&policy, &path, id, UNIX_EPOCH).unwrap(),
+                    DailyRitualsDeliveryOutcome::Delivered(_)
+                ));
+            } else {
+                let error = if phase == "after save" {
+                    result.unwrap_err()
+                } else {
+                    let DailyRitualsDeliveryOutcome::ConsumedNotDelivered(error) = result.unwrap()
+                    else {
+                        panic!("expected consumed outcome")
+                    };
+                    error
+                };
+                assert_eq!(error.to_string(), phase);
+                assert_eq!(inspect_daily_rituals_post(&policy).unwrap(), None);
+                assert!(matches!(
+                    deliver_daily_rituals_post(&policy, &path, id, UNIX_EPOCH).unwrap(),
+                    DailyRitualsDeliveryOutcome::NotPending
+                ));
+                assert_eq!(fs::read(&path).unwrap(), old);
+            }
+        }
+    }
 
     #[test]
     fn interest_selection_uses_existing_directory_guard_and_rejects_unsafe_targets() {

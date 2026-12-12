@@ -1,11 +1,11 @@
 //! A small, synthetic-only thread store for headless prototypes.
 //!
-//! This fixture is not contact delivery: it performs no permission checks, creates
-//! no archive, and does not model turn-source provenance. Store operations
+//! These low-level helpers perform no permission checks and create no archive.
+//! Store operations
 //! serialize per parent directory, so unrelated stores in the same directory
 //! can briefly contend; this keeps the lock inode stable across atomic replaces.
 
-use super::storage::DirectoryLock;
+use super::{permissions::deserialize_object, storage::DirectoryLock};
 use std::fs;
 use std::path::Path;
 
@@ -26,6 +26,37 @@ pub enum SuppliedReply {
     AskMore,
 }
 
+/// The one fixed direct post delivered into the synthetic thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FollowUp {
+    queue_id: u64,
+    route: FollowUpRoute,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FollowUpRoute {
+    DirectRook,
+}
+
+impl FollowUp {
+    /// Original recipient-local queue ID.
+    pub fn queue_id(&self) -> u64 {
+        self.queue_id
+    }
+
+    /// Stable author identity, independent of the current nickname.
+    pub fn author_id(&self) -> &'static str {
+        PERSONA_ID
+    }
+
+    /// Fixed directly authored Rook text, with no stored payload.
+    pub fn text(&self) -> &'static str {
+        "I notice those daily rituals most when I come back after being away."
+    }
+}
+
 /// Stable identities and turns for the scripted local opening.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Thread {
@@ -39,9 +70,23 @@ pub struct Thread {
     pub reply_turn_id: Option<String>,
     /// Supplied reply choice, if one was recorded.
     pub reply: Option<SuppliedReply>,
+    follow_up: Option<FollowUp>,
 }
 
 impl Thread {
+    /// The delivered fixed post, if the slot has been filled.
+    pub fn follow_up(&self) -> Option<FollowUp> {
+        self.follow_up
+    }
+
+    pub(crate) fn prepare_follow_up(&mut self, queue_id: u64) -> Result<Vec<u8>, ThreadError> {
+        self.follow_up = Some(FollowUp {
+            queue_id,
+            route: FollowUpRoute::DirectRook,
+        });
+        encode(self)
+    }
+
     /// Return the scripted opening shown to the caller.
     pub fn opening_text(&self) -> &'static str {
         OPENING_TEXT
@@ -81,6 +126,7 @@ fn fixture() -> Thread {
         opening_turn_id: OPENING_TURN_ID.into(),
         reply_turn_id: None,
         reply: None,
+        follow_up: None,
     }
 }
 
@@ -117,12 +163,36 @@ struct StoredThread {
     // Value accepts explicit null but, unlike Option, does not default missing fields.
     reply_turn_id: serde_json::Value,
     reply: serde_json::Value,
+    #[serde(default, deserialize_with = "decode_follow_up_field")]
+    follow_up: Option<Option<FollowUp>>,
 }
 
-fn decode(bytes: &[u8]) -> Result<Thread, ThreadError> {
-    let stored: StoredThread =
-        serde_json::from_slice(bytes).map_err(|_| ThreadError::InvalidStore)?;
-    if stored.schema != 1
+fn decode_follow_up_field<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<FollowUp>>, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Slot {
+        Occupied(#[serde(deserialize_with = "deserialize_object")] FollowUp),
+        Empty(()),
+    }
+    use serde::Deserialize;
+    Ok(Some(match Slot::deserialize(deserializer)? {
+        Slot::Occupied(post) => Some(post),
+        Slot::Empty(()) => None,
+    }))
+}
+
+pub(crate) fn decode(bytes: &[u8]) -> Result<Thread, ThreadError> {
+    let stored: StoredThread = {
+        use serde::Deserialize;
+        #[derive(Deserialize)]
+        struct Object(#[serde(deserialize_with = "deserialize_object")] StoredThread);
+        let Object(stored) =
+            serde_json::from_slice(bytes).map_err(|_| ThreadError::InvalidStore)?;
+        stored
+    };
+    if !matches!((stored.schema, stored.follow_up), (1, None) | (2, Some(_)))
         || stored.persona_id != PERSONA_ID
         || stored.thread_id != THREAD_ID
         || stored.opening_turn_id != OPENING_TURN_ID
@@ -138,12 +208,13 @@ fn decode(bytes: &[u8]) -> Result<Thread, ThreadError> {
     }
     let mut thread = fixture();
     thread.reply = reply;
+    thread.follow_up = stored.follow_up.flatten();
     thread.reply_turn_id = reply.map(|_| REPLY_TURN_ID.to_owned());
     Ok(thread)
 }
 
 fn encode(thread: &Thread) -> Result<Vec<u8>, ThreadError> {
-    serde_json::to_vec_pretty(&serde_json::json!({
+    let mut value = serde_json::json!({
         "schema": 1,
         "persona_id": PERSONA_ID,
         "thread_id": THREAD_ID,
@@ -151,8 +222,12 @@ fn encode(thread: &Thread) -> Result<Vec<u8>, ThreadError> {
         "opening_text": OPENING_TEXT,
         "reply_turn_id": thread.reply_turn_id,
         "reply": thread.reply.map(reply_name),
-    }))
-    .map_err(|_| ThreadError::InvalidStore)
+    });
+    if let Some(post) = thread.follow_up {
+        value["schema"] = 2.into();
+        value["follow_up"] = serde_json::to_value(post).map_err(|_| ThreadError::InvalidStore)?;
+    }
+    serde_json::to_vec_pretty(&value).map_err(|_| ThreadError::InvalidStore)
 }
 
 fn lock_directory(path: &Path) -> Result<DirectoryLock, ThreadError> {
@@ -171,6 +246,15 @@ fn write_snapshot(
     thread: &Thread,
     directory_lock: &DirectoryLock,
 ) -> Result<(), ThreadError> {
+    replace_snapshot(path, old, &encode(thread)?, directory_lock)
+}
+
+pub(crate) fn replace_snapshot(
+    path: &Path,
+    old: Option<&[u8]>,
+    bytes: &[u8],
+    directory_lock: &DirectoryLock,
+) -> Result<(), ThreadError> {
     directory_lock.check(path)?;
     let parent = path
         .parent()
@@ -184,10 +268,9 @@ fn write_snapshot(
     if current.as_deref() != old {
         return Err(ThreadError::ConcurrentChange);
     }
-    let bytes = encode(thread)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     use std::io::Write;
-    temporary.write_all(&bytes)?;
+    temporary.write_all(bytes)?;
     temporary
         .persist(path)
         .map_err(|error| ThreadError::Io(error.error))?;

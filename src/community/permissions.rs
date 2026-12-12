@@ -1,6 +1,7 @@
 //! Persisted, recipient-local admission and contact permissions.
 
 use crate::community::{
+    queue::{PendingContact, Purpose, TakenSyntheticContact},
     storage::{self, DirectoryLock},
     Contact, ContactBlock, ContactBlocks,
 };
@@ -16,7 +17,7 @@ use std::{
     time::SystemTime,
 };
 
-const VERSION: u64 = 4;
+const VERSION: u64 = 5;
 
 /// A recipient-approved shared topic, independent of persona rights.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,11 +61,11 @@ pub struct Policy {
     daily_rituals: bool,
     personas: BTreeMap<String, PersonaPolicy>,
     pub(crate) next_contact_id: u64,
-    pub(crate) pending: Vec<super::queue::TakenSyntheticContact>,
+    pub(crate) pending: Vec<PendingContact>,
 }
 
 impl Policy {
-    /// Load a strict version-1 through version-4 policy; a missing file is an empty, deny-by-default policy.
+    /// Load a strict version-1 through version-5 policy; a missing file is an empty, deny-by-default policy.
     pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
         storage::create_policy_parent(path)?;
@@ -131,7 +132,7 @@ impl Policy {
                 self.introduction.suppress();
             }
             self.pending
-                .retain(|item| !item.contact.involves(&persona_id));
+                .retain(|item| !item.record.contact.involves(&persona_id));
         }
         self.personas.insert(persona_id, settings);
     }
@@ -300,7 +301,7 @@ impl Policy {
 fn encode(
     personas: &BTreeMap<String, PersonaPolicy>,
     next_contact_id: u64,
-    pending: &[super::queue::TakenSyntheticContact],
+    pending: &[PendingContact],
     introduction: super::introductions::IntroductionState,
     daily_rituals: bool,
 ) -> io::Result<Vec<u8>> {
@@ -343,7 +344,7 @@ struct QueuePolicyDocument {
     #[serde(deserialize_with = "deserialize_personas")]
     personas: BTreeMap<String, PersonaRecord>,
     next_contact_id: u64,
-    pending: Vec<super::queue::TakenSyntheticContact>,
+    pending: Vec<TakenSyntheticContact>,
 }
 
 #[derive(Deserialize)]
@@ -353,7 +354,7 @@ struct IntroductionPolicyDocument {
     #[serde(deserialize_with = "deserialize_personas")]
     personas: BTreeMap<String, PersonaRecord>,
     next_contact_id: u64,
-    pending: Vec<super::queue::TakenSyntheticContact>,
+    pending: Vec<TakenSyntheticContact>,
     #[serde(deserialize_with = "deserialize_object")]
     introduction: super::introductions::IntroductionRecord,
 }
@@ -371,11 +372,18 @@ struct InterestPolicyDocument {
     #[serde(deserialize_with = "deserialize_personas")]
     personas: BTreeMap<String, PersonaRecord>,
     next_contact_id: u64,
-    pending: Vec<super::queue::TakenSyntheticContact>,
+    pending: Vec<VersionedPending>,
     #[serde(deserialize_with = "deserialize_object")]
     introduction: super::introductions::IntroductionRecord,
     #[serde(deserialize_with = "deserialize_object")]
     shared_interests: SharedInterests,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum VersionedPending {
+    Marked(PendingContact),
+    Legacy(TakenSyntheticContact),
 }
 
 #[derive(Deserialize)]
@@ -390,7 +398,7 @@ enum PolicyDocument {
 type DecodedPolicy = (
     BTreeMap<String, PersonaPolicy>,
     u64,
-    Vec<super::queue::TakenSyntheticContact>,
+    Vec<PendingContact>,
     super::introductions::IntroductionState,
     bool,
 );
@@ -490,6 +498,12 @@ fn decode(bytes: &[u8]) -> io::Result<DecodedPolicy> {
     let document: PolicyDocument = serde_json::from_slice(bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     use super::introductions::IntroductionState;
+    let generic = |pending: Vec<TakenSyntheticContact>| {
+        pending
+            .into_iter()
+            .map(Into::into)
+            .collect::<Vec<PendingContact>>()
+    };
     let (personas, next_contact_id, pending, introduction, daily_rituals) = match document {
         PolicyDocument::Legacy(doc) if doc.version == 1 => (
             doc.personas,
@@ -501,7 +515,7 @@ fn decode(bytes: &[u8]) -> io::Result<DecodedPolicy> {
         PolicyDocument::Queue(doc) if doc.version == 2 => (
             doc.personas,
             doc.next_contact_id,
-            doc.pending,
+            generic(doc.pending),
             IntroductionState::NotOffered,
             false,
         ),
@@ -510,26 +524,42 @@ fn decode(bytes: &[u8]) -> io::Result<DecodedPolicy> {
             (
                 doc.personas,
                 doc.next_contact_id,
-                doc.pending,
+                generic(doc.pending),
                 doc.introduction.state,
                 false,
             )
         }
-        PolicyDocument::Interest(doc) if doc.version == VERSION => {
+        PolicyDocument::Interest(doc) if matches!(doc.version, 4 | VERSION) => {
             doc.introduction.validate()?;
+            let pending = doc
+                .pending
+                .into_iter()
+                .map(|item| match (doc.version, item) {
+                    (4, VersionedPending::Legacy(item)) => Ok(item.into()),
+                    (VERSION, VersionedPending::Marked(item)) => Ok(item),
+                    _ => Err(invalid("pending contact does not match policy version")),
+                })
+                .collect::<io::Result<_>>()?;
             (
                 doc.personas,
                 doc.next_contact_id,
-                doc.pending,
+                pending,
                 doc.introduction.state,
                 doc.shared_interests.daily_rituals,
             )
         }
         _ => return Err(invalid("unsupported policy version")),
     };
-    if pending.len() > super::queue::MAX_PENDING
-        || pending.iter().any(|item| item.id >= next_contact_id)
-        || pending.windows(2).any(|pair| pair[0].id >= pair[1].id)
+    if pending
+        .iter()
+        .filter(|item| item.purpose == Purpose::DailyRitualsPost)
+        .count()
+        > 1
+        || pending.len() > super::queue::MAX_PENDING
+        || pending.iter().any(|item| item.record.id >= next_contact_id)
+        || pending
+            .windows(2)
+            .any(|pair| pair[0].record.id >= pair[1].record.id)
     {
         return Err(invalid("invalid pending contact ledger"));
     }
@@ -609,7 +639,7 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), bytes);
         policy.save().unwrap();
         let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved["version"], 4);
+        assert_eq!(saved["version"], 5);
         assert_eq!(saved["next_contact_id"], 7);
         assert_eq!(saved["pending"], serde_json::json!([]));
         assert_eq!(saved["introduction"]["state"], "NotOffered");

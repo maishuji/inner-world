@@ -166,8 +166,11 @@ fn stale_explicit_targets_and_deleted_or_corrupt_policy_never_resurrect() {
 #[test]
 fn v4_interests_are_required_strict_objects_without_salvage() {
     let (_dir, p) = setup();
-    let valid = String::from_utf8(fs::read(&p.policy).unwrap()).unwrap();
-    let value: serde_json::Value = serde_json::from_str(&valid).unwrap();
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&p.policy).unwrap()).unwrap();
+    value["version"] = 4.into();
+    let valid = value.to_string();
+    fs::write(&p.policy, &valid).unwrap();
     let mut cases = vec![];
     for interest in [
         serde_json::json!([]),
@@ -249,6 +252,14 @@ fn legacy_policies_load_off_without_rewriting_and_next_save_preserves_all_other_
             v.as_object_mut().unwrap().remove("pending");
             v.as_object_mut().unwrap().remove("next_contact_id");
         }
+        if let Some(items) = v
+            .get_mut("pending")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for item in items {
+                item.as_object_mut().unwrap().remove("purpose");
+            }
+        }
         let bytes = serde_json::to_vec_pretty(&v).unwrap();
         fs::write(&p.policy, &bytes).unwrap();
         assert!(!actions::inspect_interest(&p.policy).unwrap().enabled());
@@ -262,11 +273,19 @@ fn legacy_policies_load_off_without_rewriting_and_next_save_preserves_all_other_
         loaded.save().unwrap();
         let saved: serde_json::Value =
             serde_json::from_slice(&fs::read(&p.policy).unwrap()).unwrap();
-        assert_eq!(saved["version"], 4);
+        assert_eq!(saved["version"], 5);
         assert_eq!(
             saved["shared_interests"],
             serde_json::json!({"daily_rituals":false})
         );
+        if let Some(items) = v
+            .get_mut("pending")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for item in items {
+                item["purpose"] = "generic".into();
+            }
+        }
         for key in ["personas", "pending", "next_contact_id", "introduction"] {
             if let Some(old) = v.get(key) {
                 assert_eq!(&saved[key], old);
