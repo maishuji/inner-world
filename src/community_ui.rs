@@ -1,4 +1,5 @@
 use carnet_echo::community::{
+    actions::DailyRitualsDeliveryOutcome,
     actions::{self, ContactControl, ContactControlsView, SyntheticNickname},
     disclosure::{StubOutcome, StubTrial},
     introductions::{
@@ -339,6 +340,9 @@ struct ThreadWidgets<'a> {
     opening: &'a gtk::Label,
     reply_label: &'a gtk::Label,
     status: &'a gtk::Label,
+    follow_up: &'a gtk::Label,
+    prepare_follow_up: &'a gtk::Button,
+    receive_follow_up: &'a gtk::Button,
     replies: &'a [gtk::Button; 3],
 }
 
@@ -353,6 +357,9 @@ fn display_thread(
         opening,
         reply_label,
         status,
+        follow_up,
+        prepare_follow_up,
+        receive_follow_up,
         replies,
     } = widgets;
     let Some(settings) = permissions else {
@@ -360,6 +367,9 @@ fn display_thread(
         opening.set_text("");
         reply_label.set_text("");
         status.set_text("Politique indisponible : contenu fermé.");
+        follow_up.set_text("");
+        prepare_follow_up.set_sensitive(false);
+        receive_follow_up.set_sensitive(false);
         replies
             .iter()
             .for_each(|button| button.set_sensitive(false));
@@ -390,6 +400,9 @@ fn display_thread(
         opening.set_text("");
         reply_label.set_text("");
         status.set_text("Persona bloquée.");
+        follow_up.set_text("");
+        prepare_follow_up.set_sensitive(false);
+        receive_follow_up.set_sensitive(false);
         replies
             .iter()
             .for_each(|button| button.set_sensitive(false));
@@ -399,12 +412,26 @@ fn display_thread(
         opening.set_text("");
         reply_label.set_text("");
         status.set_text("Le fil n’est pas chargé.");
+        follow_up.set_text("");
+        prepare_follow_up.set_sensitive(false);
+        receive_follow_up.set_sensitive(false);
         replies
             .iter()
             .for_each(|button| button.set_sensitive(false));
         return;
     };
     opening.set_text(&format!("Ouverture : {}", thread.opening_text()));
+    if let Some(post) = thread.follow_up() {
+        follow_up.set_text(&format!(
+            "Suivi reçu — {} ({}) : {} (identifiant local {}).",
+            settings.nickname,
+            post.author_id(),
+            post.text(),
+            post.queue_id()
+        ));
+    } else {
+        follow_up.set_text("");
+    }
     if let Some(reply) = thread.reply_text() {
         reply_label.set_text(&format!("Réponse choisie : {reply}"));
         status.set_text("Réponse enregistrée dans le dossier explicitement choisi.");
@@ -412,6 +439,7 @@ fn display_thread(
         reply_label.set_text("");
         status.set_text("Aucune réponse choisie.");
     }
+    prepare_follow_up.set_sensitive(settings.may_post && thread.follow_up().is_none());
     let available = thread.reply.is_none();
     replies
         .iter()
@@ -512,6 +540,16 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
     let reply_label = gtk::Label::new(None);
     reply_label.set_wrap(true);
     reply_label.set_xalign(0.0);
+    let follow_up = gtk::Label::new(None);
+    follow_up.set_wrap(true);
+    follow_up.set_xalign(0.0);
+    let prepare_follow_up = gtk::Button::with_label("Préparer un suivi local");
+    let receive_follow_up = gtk::Button::with_label("Recevoir le suivi local");
+    prepare_follow_up.set_sensitive(false);
+    receive_follow_up.set_sensitive(false);
+    let follow_up_controls = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    follow_up_controls.append(&prepare_follow_up);
+    follow_up_controls.append(&receive_follow_up);
     let status = gtk::Label::new(None);
     status.set_wrap(true);
     status.set_xalign(0.0);
@@ -521,10 +559,12 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         &persona,
         &opening,
         &reply_label,
+        &follow_up,
         &status,
     ] {
         layout.append(widget);
     }
+    layout.append(&follow_up_controls);
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let agree = gtk::Button::with_label("Je suis d’accord");
     let disagree = gtk::Button::with_label("Je ne suis pas d’accord");
@@ -759,6 +799,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
     }
 
     let state = Rc::new(RefCell::new(initial_thread));
+    let displayed_follow_up_id = Rc::new(std::cell::Cell::new(None::<u64>));
     let settings = Rc::new(RefCell::new(initial_settings));
     let displayed_controls = Rc::new(RefCell::new(None::<ContactControlsView>));
     let interest = Rc::new(RefCell::new(initial_interest));
@@ -791,6 +832,10 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let opening = opening.clone();
         let reply_label = reply_label.clone();
         let status = status.clone();
+        let follow_up = follow_up.clone();
+        let prepare_follow_up = prepare_follow_up.clone();
+        let receive_follow_up = receive_follow_up.clone();
+        let displayed_follow_up_id = displayed_follow_up_id.clone();
         let replies = replies.clone();
         let admit = admit.clone();
         let block = block.clone();
@@ -837,6 +882,19 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                     None
                 }
             };
+            let pending_follow_up_id = match actions::inspect_daily_rituals_post(&policy_path) {
+                Ok(id) => {
+                    displayed_follow_up_id.set(id);
+                    id
+                }
+                Err(error) => {
+                    displayed_follow_up_id.set(None);
+                    follow_up.set_text(&format!(
+                        "Suivi local indisponible ; aucun contenu affiché ({error})."
+                    ));
+                    None
+                }
+            };
             match (ritual_enabled, Policy::load(&policy_path)) {
                 (_, Err(error)) => {
                     *settings.borrow_mut() = None;
@@ -849,6 +907,9 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                             opening: &opening,
                             reply_label: &reply_label,
                             status: &status,
+                            follow_up: &follow_up,
+                            prepare_follow_up: &prepare_follow_up,
+                            receive_follow_up: &receive_follow_up,
                             replies: &replies,
                         },
                         false,
@@ -891,14 +952,52 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                             opening: &opening,
                             reply_label: &reply_label,
                             status: &status,
+                            follow_up: &follow_up,
+                            prepare_follow_up: &prepare_follow_up,
+                            receive_follow_up: &receive_follow_up,
                             replies: &replies,
                         },
                         blocked,
                         current.as_ref(),
                     );
+                    let slot_filled = state
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|thread| thread.follow_up().is_some());
+                    let can_post = current.as_ref().is_some_and(|settings| settings.may_post);
+                    prepare_follow_up.set_sensitive(
+                        permitted
+                            && !blocked
+                            && can_post
+                            && !slot_filled
+                            && pending_follow_up_id.is_none(),
+                    );
+                    receive_follow_up.set_sensitive(
+                        permitted && !blocked && !slot_filled && pending_follow_up_id.is_some(),
+                    );
+                    if slot_filled {
+                        if let Some(post) = state.borrow().as_ref().and_then(Thread::follow_up) {
+                            follow_up.set_text(&format!(
+                                "Suivi reçu — {} ({}) : {} (identifiant local {}). Le fil ne peut contenir qu’un seul suivi.",
+                                current.as_ref().map_or(NICKNAME, |settings| settings.nickname.as_str()),
+                                post.author_id(),
+                                post.text(),
+                                post.queue_id()
+                            ));
+                        }
+                    } else if pending_follow_up_id.is_some() && permitted && !blocked {
+                        follow_up.set_text(
+                            "Un suivi local est en attente. Aucun contenu n’est affiché avant sa réception explicite.",
+                        );
+                    } else if !ritual_enabled {
+                        follow_up.set_text("");
+                    } else {
+                        follow_up.set_text("Aucun suivi local en attente.");
+                    }
                     if !ritual_enabled {
                         opening.set_text("");
                         reply_label.set_text("");
+                        follow_up.set_text("");
                         status.set_text("Rituels désactivés : le fil synthétique conservé est masqué. Réactivez explicitement pour le consulter.");
                         replies
                             .iter()
@@ -935,6 +1034,9 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                             opening: &opening,
                             reply_label: &reply_label,
                             status: &status,
+                            follow_up: &follow_up,
+                            prepare_follow_up: &prepare_follow_up,
+                            receive_follow_up: &receive_follow_up,
                             replies: &replies,
                         },
                         false,
@@ -950,6 +1052,66 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         }
     });
     refresh();
+
+    {
+        let policy_path = policy_path.clone();
+        let path = path.clone();
+        let refresh = refresh.clone();
+        let status = status.clone();
+        prepare_follow_up.connect_clicked(move |_| {
+            match actions::enqueue_daily_rituals_post(&policy_path, &path, SystemTime::now()) {
+                Ok(_) => refresh(),
+                Err(error) => {
+                    refresh();
+                    status.set_text(&format!(
+                        "Suivi non préparé : {error}. Vérifiez l’état rechargé avant une nouvelle action explicite."
+                    ));
+                }
+            }
+        });
+    }
+    {
+        let policy_path = policy_path.clone();
+        let path = path.clone();
+        let displayed_id = displayed_follow_up_id.clone();
+        let refresh = refresh.clone();
+        let status = status.clone();
+        receive_follow_up.connect_clicked(move |_| {
+            let Some(id) = displayed_id.get() else {
+                refresh();
+                status.set_text("Aucun suivi affiché comme étant en attente ; aucun contenu reçu.");
+                return;
+            };
+            match actions::deliver_daily_rituals_post(
+                &policy_path,
+                &path,
+                id,
+                SystemTime::now(),
+            ) {
+                Ok(DailyRitualsDeliveryOutcome::Delivered(_)) => refresh(),
+                Ok(DailyRitualsDeliveryOutcome::Suppressed) => {
+                    refresh();
+                    status.set_text("Le suivi local n’a pas été reçu selon l’état actuel des accès.");
+                }
+                Ok(DailyRitualsDeliveryOutcome::NotPending) => {
+                    refresh();
+                    status.set_text("Ce suivi affiché n’est plus en attente ; aucun contenu reçu.");
+                }
+                Ok(DailyRitualsDeliveryOutcome::ConsumedNotDelivered(error)) => {
+                    refresh();
+                    status.set_text(&format!(
+                        "Le suivi a été consommé mais n’a pas été enregistré dans le fil ({error}). Il est perdu et ne sera pas réessayé ni remis en file. Vérifiez l’état rechargé."
+                    ));
+                }
+                Err(error) => {
+                    refresh();
+                    status.set_text(&format!(
+                        "État de réception incertain ({error}). L’état a été rechargé ; ne supposez pas un retour arrière et vérifiez-le avant toute action explicite."
+                    ));
+                }
+            }
+        });
+    }
 
     {
         let policy_path = policy_path.clone();
@@ -1275,7 +1437,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
             let Some(displayed) = settings.borrow().clone() else { refresh(); return; };
             button.set_sensitive(false);
             let dialog = gtk::Dialog::builder().title("Confirmer la suppression").transient_for(&window).modal(true).destroy_with_parent(true).default_width(520).build();
-            let prompt = gtk::Label::new(Some(&format!("Supprimer le fil synthétique enregistré dans ce fichier ?\n{}\nL’essai scénarisé en attente sera annulé ; les permissions, l’introduction et l’état d’aide à la sécurité seront conservés.", path.display())));
+            let prompt = gtk::Label::new(Some(&format!("Supprimer le fil synthétique enregistré dans ce fichier ?\n{}\nTout suivi local en attente sera annulé ; les permissions, l’intérêt et l’introduction seront conservés. Une erreur pendant la réinitialisation peut laisser un état partiel ; vérifiez l’état rechargé.", path.display())));
             prompt.set_wrap(true);
             prompt.set_xalign(0.0);
             dialog.content_area().append(&prompt);
@@ -1329,7 +1491,9 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                         Err(error) => {
                             *state.borrow_mut() = None;
                             refresh();
-                            status.set_text(&error);
+                            status.set_text(&format!(
+                                "Réinitialisation non confirmée ({error}). La file locale ou le fil peut avoir été modifié partiellement ; vérifiez l’état rechargé."
+                            ));
                         }
                     }
                 }
