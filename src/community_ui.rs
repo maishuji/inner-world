@@ -252,6 +252,9 @@ struct FollowUpRefresh {
     thread: Rc<RefCell<Option<Thread>>>,
     displayed_id: Rc<std::cell::Cell<Option<u64>>>,
     scripted_view: Rc<RefCell<Option<ScenarioView>>>,
+    scripted_status: gtk::Label,
+    scripted_content: gtk::Label,
+    scripted_guidance: gtk::Label,
     follow_up: gtk::Label,
     prepare: gtk::Button,
     receive: gtk::Button,
@@ -261,11 +264,18 @@ fn refresh_follow_up_projection(refresh: &FollowUpRefresh) {
     let scenario_status = match scripted::inspect(&refresh.paths, SystemTime::now()) {
         Ok(view) => {
             let status = view.status;
+            let (state, persona, guidance) = scripted_projection(&view);
+            refresh.scripted_status.set_text(&state);
+            refresh.scripted_content.set_text(persona);
+            refresh.scripted_guidance.set_text(guidance);
             *refresh.scripted_view.borrow_mut() = Some(view);
             Some(status)
         }
-        Err(_) => {
+        Err(error) => {
             *refresh.scripted_view.borrow_mut() = None;
+            refresh.scripted_status.set_text(&scripted_error(error));
+            refresh.scripted_content.set_text("");
+            refresh.scripted_guidance.set_text("");
             None
         }
     };
@@ -282,11 +292,19 @@ fn refresh_follow_up_projection(refresh: &FollowUpRefresh) {
     let interest = actions::inspect_interest(&refresh.policy_path)
         .ok()
         .is_some_and(|selection| selection.enabled());
-    let thread = refresh.thread.borrow().clone();
-    let thread_exists = inspect_existing_thread_file(&refresh.thread_path).unwrap_or(false);
-    let thread_loaded =
-        thread.is_some() && thread_exists && scenario_status.is_some() && queue_inspected;
     let permitted = interest && policy.as_ref().is_some_and(allowed);
+    let thread = if permitted {
+        actions::inspect_existing_thread(
+            &refresh.policy_path,
+            &refresh.thread_path,
+            SystemTime::now(),
+        )
+        .ok()
+    } else {
+        None
+    };
+    *refresh.thread.borrow_mut() = thread.clone();
+    let thread_loaded = thread.is_some() && scenario_status.is_some() && queue_inspected;
     let blocked = current
         .as_ref()
         .is_some_and(|settings| actively_blocked(settings.block, SystemTime::now()));
@@ -322,14 +340,6 @@ fn refresh_follow_up_projection(refresh: &FollowUpRefresh) {
         );
     } else {
         refresh.follow_up.set_text("Aucun suivi local en attente.");
-    }
-}
-
-fn inspect_existing_thread_file(path: &Path) -> std::io::Result<bool> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => Ok(metadata.file_type().is_file()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
     }
 }
 
@@ -1170,16 +1180,31 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
     });
     refresh();
 
+    let follow_up_projection = FollowUpRefresh {
+        paths: scripted_paths.clone(),
+        policy_path: policy_path.clone(),
+        thread_path: path.clone(),
+        thread: state.clone(),
+        displayed_id: displayed_follow_up_id.clone(),
+        scripted_view: scripted_view.clone(),
+        scripted_status: scripted_status_label.clone(),
+        scripted_content: scripted_content.clone(),
+        scripted_guidance: scripted_guidance.clone(),
+        follow_up: follow_up.clone(),
+        prepare: prepare_follow_up.clone(),
+        receive: receive_follow_up.clone(),
+    };
+
     {
         let policy_path = policy_path.clone();
         let path = path.clone();
-        let refresh = refresh.clone();
+        let projection = follow_up_projection.clone();
         let status = status.clone();
         prepare_follow_up.connect_clicked(move |_| {
             match actions::enqueue_daily_rituals_post(&policy_path, &path, SystemTime::now()) {
-                Ok(_) => refresh(),
+                Ok(_) => refresh_follow_up_projection(&projection),
                 Err(error) => {
-                    refresh();
+                    refresh_follow_up_projection(&projection);
                     status.set_text(&format!(
                         "Préparation non confirmée ({error}). L’état a été rechargé ; le suivi a peut-être été ajouté. Vérifiez l’identifiant en attente avant toute nouvelle action explicite."
                     ));
@@ -1191,11 +1216,12 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let policy_path = policy_path.clone();
         let path = path.clone();
         let displayed_id = displayed_follow_up_id.clone();
-        let refresh = refresh.clone();
+        let projection = follow_up_projection.clone();
+        let state = state.clone();
         let status = status.clone();
         receive_follow_up.connect_clicked(move |_| {
             let Some(id) = displayed_id.get() else {
-                refresh();
+                refresh_follow_up_projection(&projection);
                 status.set_text("Aucun suivi affiché comme étant en attente ; aucun contenu reçu.");
                 return;
             };
@@ -1205,23 +1231,26 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                 id,
                 SystemTime::now(),
             ) {
-                Ok(DailyRitualsDeliveryOutcome::Delivered(_)) => refresh(),
+                Ok(DailyRitualsDeliveryOutcome::Delivered(thread)) => {
+                    *state.borrow_mut() = Some(thread);
+                    refresh_follow_up_projection(&projection);
+                }
                 Ok(DailyRitualsDeliveryOutcome::Suppressed) => {
-                    refresh();
+                    refresh_follow_up_projection(&projection);
                     status.set_text("Le suivi local n’a pas été reçu selon l’état actuel des accès.");
                 }
                 Ok(DailyRitualsDeliveryOutcome::NotPending) => {
-                    refresh();
+                    refresh_follow_up_projection(&projection);
                     status.set_text("Ce suivi affiché n’est plus en attente ; aucun contenu reçu.");
                 }
                 Ok(DailyRitualsDeliveryOutcome::ConsumedNotDelivered(error)) => {
-                    refresh();
+                    refresh_follow_up_projection(&projection);
                     status.set_text(&format!(
                         "Le suivi a été consommé mais n’a pas été enregistré dans le fil ({error}). Il est perdu et ne sera pas réessayé ni remis en file. Vérifiez l’état rechargé."
                     ));
                 }
                 Err(error) => {
-                    refresh();
+                    refresh_follow_up_projection(&projection);
                     status.set_text(&format!(
                         "État de réception incertain ({error}). L’état a été rechargé ; ne supposez pas un retour arrière et vérifiez-le avant toute action explicite."
                     ));
@@ -1619,17 +1648,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
             dialog.present();
         });
     }
-    let follow_up_projection = FollowUpRefresh {
-        paths: scripted_paths.clone(),
-        policy_path: policy_path.clone(),
-        thread_path: path.clone(),
-        thread: state.clone(),
-        displayed_id: displayed_follow_up_id.clone(),
-        scripted_view: scripted_view.clone(),
-        follow_up: follow_up.clone(),
-        prepare: prepare_follow_up.clone(),
-        receive: receive_follow_up.clone(),
-    };
+
     let reload_scripted = Rc::new({
         let paths = scripted_paths.clone();
         let current = scripted_view.clone();
@@ -1861,15 +1880,6 @@ mod tests {
     use super::*;
     use carnet_echo::community::{queue, thread};
     use std::fs;
-
-    #[test]
-    fn refreshing_an_absent_thread_is_read_only() {
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let path = directory.path().join(STORE_NAME);
-        assert!(!inspect_existing_thread_file(&path).expect("inspect absent thread"));
-        assert!(!path.exists());
-        assert!(!inspect_existing_thread_file(directory.path()).expect("inspect directory"));
-    }
 
     #[test]
     fn follow_up_offers_require_a_loaded_thread_and_safe_inspected_scenario() {
