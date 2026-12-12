@@ -736,3 +736,37 @@ fn safety_command_using_custom_sibling_still_cancels_authoritative_follow_up() {
     assert!(!alternate.policy.exists());
     assert!(!alternate.thread.exists());
 }
+
+#[test]
+fn restart_after_custom_sibling_reset_cancels_authoritative_follow_up() {
+    let (_dir, p) = setup();
+    thread::open(&p.thread).unwrap();
+    let original = fs::read(&p.thread).unwrap();
+    let id = enqueue(&p);
+    let generic = queue::enqueue(&p.policy, direct(), ContactRight::Post, UNIX_EPOCH).unwrap();
+    let mut sibling = p.clone();
+    sibling.thread = p.thread.with_file_name("thread.json");
+    thread::open(&sibling.thread).unwrap();
+    let idle = scripted::inspect(&sibling, UNIX_EPOCH).unwrap();
+    scripted::apply(
+        &sibling,
+        &idle.revision,
+        ScenarioCommand::Start(scripted::ScriptedReply::ConstructiveCritique),
+        UNIX_EPOCH,
+    )
+    .unwrap();
+    actions::reset(&p.policy, &sibling.thread, PersonaBlock::None, UNIX_EPOCH).unwrap();
+    assert_eq!(inspect_daily_rituals_post(&p.policy).unwrap(), Some(id));
+    // Restart through a different selected policy too: the shared sidecar still
+    // must not reopen delivery while the authoritative policy holds the old ID.
+    sibling.policy = p.policy.with_file_name("alternate.json");
+    fs::copy(&p.policy, &sibling.policy).unwrap();
+    let alternate = fs::read(&sibling.policy).unwrap();
+    let stopped = scripted::inspect(&sibling, UNIX_EPOCH).unwrap();
+    assert_eq!(stopped.status, scripted::ScenarioStatus::Stopped);
+    scripted::restart_trial(&sibling, &stopped.revision, UNIX_EPOCH).unwrap();
+    assert!(matches!(deliver(&p, id), Outcome::NotPending));
+    assert_eq!(fs::read(&p.thread).unwrap(), original);
+    assert_eq!(fs::read(&sibling.policy).unwrap(), alternate);
+    assert_eq!(queue::drain(&p.policy, UNIX_EPOCH).unwrap()[0].id, generic);
+}

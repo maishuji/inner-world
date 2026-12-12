@@ -792,6 +792,65 @@ mod tests {
     }
 
     #[test]
+    fn restart_after_reset_policy_failure_before_rename_does_not_rearm_post() {
+        let (_dir, previous_policy, path) = setup();
+        let policy = previous_policy.with_file_name(DAILY_RITUALS_POLICY_BASENAME);
+        let path = path.with_file_name(DAILY_RITUALS_THREAD_BASENAME);
+        fs::rename(previous_policy, &policy).unwrap();
+        open(&policy, &path, UNIX_EPOCH).unwrap();
+        let id = enqueue_daily_rituals_post(&policy, &path, UNIX_EPOCH).unwrap();
+        let generic = queue::enqueue(
+            &policy,
+            SyntheticContact::Direct {
+                sender: thread::PERSONA_ID.into(),
+            },
+            ContactRight::Post,
+            UNIX_EPOCH,
+        )
+        .unwrap();
+        let old_policy = fs::read(&policy).unwrap();
+        let old_thread = fs::read(&path).unwrap();
+        let paths = ScenarioPaths {
+            policy: policy.clone(),
+            thread: path.clone(),
+            scenario: path.with_file_name("community-scripted.json"),
+        };
+        let idle = scripted::inspect(&paths, UNIX_EPOCH).unwrap();
+        scripted::apply(
+            &paths,
+            &idle.revision,
+            scripted::ScenarioCommand::Start(scripted::ScriptedReply::ConstructiveCritique),
+            UNIX_EPOCH,
+        )
+        .unwrap();
+        let error = reset_with_replacement(
+            &policy,
+            &path,
+            PersonaBlock::None,
+            UNIX_EPOCH,
+            |policy, guard| {
+                assert_eq!(queue::daily_rituals_id(policy), None);
+                let (view, _) = scripted::disclosure_snapshot(&paths, guard)?;
+                assert_eq!(view.status, ScenarioStatus::Stopped);
+                assert_eq!(fs::read(&paths.policy)?, old_policy);
+                Err(io::Error::other("policy write failed before rename"))
+            },
+            |_, _| panic!("must not replace thread after save error"),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "policy write failed before rename");
+        assert_eq!(inspect_daily_rituals_post(&policy).unwrap(), Some(id));
+        let stopped = scripted::inspect(&paths, UNIX_EPOCH).unwrap();
+        scripted::restart_trial(&paths, &stopped.revision, UNIX_EPOCH).unwrap();
+        assert!(matches!(
+            deliver_daily_rituals_post(&policy, &path, id, UNIX_EPOCH).unwrap(),
+            DailyRitualsDeliveryOutcome::NotPending
+        ));
+        assert_eq!(fs::read(&path).unwrap(), old_thread);
+        assert_eq!(queue::drain(&policy, UNIX_EPOCH).unwrap()[0].id, generic);
+    }
+
+    #[test]
     fn interest_selection_uses_existing_directory_guard_and_rejects_unsafe_targets() {
         let (dir, policy, _) = setup();
         let selection = inspect_interest(&policy).unwrap();
