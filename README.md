@@ -2,92 +2,65 @@
 
 **A personal space for conversation, deliberate thinking, and rediscovering ideas.**
 
-Inner World is being built as one Linux desktop application around three complementary spaces: **Community**, **Workshop**, and **Library**. It grows out of Carnet Echo; the executable and stored-data identity are still `carnet-echo`.
-
 ## Getting Started
 
-The Rust/GTK prototype now includes a **Community-first local conversation POC**, alongside the Library and the older scripted validation screen—not yet the complete three-space application. On Linux, with Rust 1.89+ and the GTK 4 development dependencies installed:
+Inner World is an early Linux desktop project, growing out of Carnet Echo. Its first public Community proof of concept (POC) lets you have a free-form conversation with one clearly artificial persona using a local Ollama model. This is a source-based preview, not a packaged release or the complete product.
 
-**Try a real local conversation with Rook:**
+### Try the local Community POC
 
-With Ollama running locally, `qwen2.5:14b` already installed, and `/usr/bin/curl` available:
+You need Linux with a graphical session, Rust and Cargo 1.89 or newer, GTK 4 development libraries, `pkg-config`, `/usr/bin/curl`, and a local Ollama service with an installed GGUF chat model, such as `qwen2.5:14b` (the default). The app does not download the model or start Ollama. For offline use, [disable cloud features on the Ollama daemon](https://docs.ollama.com/faq#how-do-i-disable-ollama-s-cloud-features); a loopback address does not enforce offline inference.
 
 ```sh
+git clone https://github.com/maishuji/inner-world.git
+cd inner-world
 cargo run --locked -- --community-local
+# or
+make run
 ```
 
-Write freely and choose **Envoyer**. You can cancel generation or quit; to discard an active conversation, cancel first, wait for cleanup, then choose **Nouvelle conversation**. Conversations are kept only in session memory and discarded on close; there is no Library access or remote fallback. See the [local POC guide](docs/guides/community-local-poc.md) for limits, data handling and feedback prompts.
-
-**Explore the Library with a folder of Markdown notes:**
-
-```sh
-cargo run --locked -- /path/to/notes
-```
-
-Search a phrase, add a theme manually, then restart and find the note again. Source notes are not modified. Start with synthetic notes if you are evaluating the app.
-
-**Try the synthetic Community prototype separately:**
-
-1. Run `mktemp -d` to create a disposable trial directory.
-2. Run `cargo run --locked -- --community-demo` followed by that exact existing directory path.
-3. Admit the simulated persona, then explicitly choose **Autoriser les rituels du quotidien**. Admission and interest approval are separate decisions.
-4. Read the fixed opening, choose a supplied reply, and reopen the same directory to test continuity.
-
-This separate Community demo uses authored content, not a live AI provider. Its replies remain supplied choices; use `--community-local` for free-form conversation. Neither Community path automatically transmits Library notes. See the [Community demo guide](docs/guides/community-demo.md) for controls and storage limits, and the [owner walkthrough](docs/guides/community-validation.md#owner-walkthrough-still-required) for evaluation.
+Write a message and choose **Envoyer**. The interface is currently in French. You can switch among separate conversations and drafts in the same window. Inner World does not save them: closing the window discards their in-app history. Ollama's own logging and operating-system retention are outside that guarantee. There is no Library access or remote fallback. See the [local POC guide](docs/guides/community-local-poc.md) for what is sent, limits, and trial guidance.
 
 ## Overview
 
-### The ambition: more than a chat window or an archive
+Inner World is intended to be a personal space with recurring, clearly artificial personas—not a productivity funnel or a system that pressures you to produce, share, or return. Conversation can be worthwhile without becoming a task. The person using the app chooses what, if anything, to carry forward.
 
-Inner World should be worth opening even when there is nothing to accomplish. A conversation may stay a conversation. An idea may become a focused working session. Only material the owner chooses to keep should become part of the Library.
+The longer-term direction brings together three complementary spaces:
 
-- **Community — enter without a task.** The goal is a small, recurring community of clearly artificial personas with recognizable identities, nicknames and shared interests. They can initiate a relevant exchange, offer a different perspective, or propose an introduction. The owner can reply, disagree, decline, ignore, stop, or block contact. Posting, interruption and access to prior material are separate permissions—not consequences of simply joining a conversation.
-- **Workshop — choose to think something through.** The intended in-app workspace supports brainstorming from a blank draft or selected conversation turns. Continuing a thought is not the same as archiving it, disclosing its context to another persona, or changing the earlier record.
-- **Library — find what is worth returning to.** External Markdown notes and explicitly retained material should make earlier thinking easier to retrieve. The longer-term discovery view should show how interests and ideas recur over time, distinguishing volume from recurrence rather than treating activity as insight.
+- **Community — a place to enter without a task.** A small recurring community of artificial personas should have recognizable identities, shared interests, and distinct perspectives. They could start relevant conversations or propose introductions, subject to your choices. Joining a conversation should not silently grant permission to post, interrupt, access earlier material, or introduce someone.
+- **Workshop — choose to explore an idea.** The intended in-app workspace supports brainstorming from a blank draft or selected conversation turns. Continuing a thought should not automatically archive it or disclose its context.
+- **Library — rediscover what you chose to keep.** Local Markdown notes and deliberately retained material should make earlier thinking easier to retrieve. A future discovery view could reveal recurring interests and connections over time. The Library remains useful on its own; using Community does not require importing an archive.
 
-These are parts of one experience, not three mandatory steps. Community must not depend on importing an archive; the Library must remain useful without a persona conversation.
+These are product aims, not a claim that all three spaces are implemented. Today, the local conversation POC and the working Library are available, alongside an older synthetic Community developer demo. The full multi-person Community, in-app Workshop, notifications, and discovery graph are not delivered. The demo is a separate scripted prototype, not a live multi-person AI environment; its details belong in the [demo guide](docs/guides/community-demo.md).
 
-### What exists today
-
-| Space or capability | Current state |
-| --- | --- |
-| **Library / Carnet Echo** | Working Markdown browsing, text/theme search, reviewed theme assignments, chronology and session statistics. Optional remote theme suggestions require explicit excerpt confirmation. |
-| **Community local POC** | Free-form conversation with one explicitly artificial persona through local Ollama (`qwen2.5:14b`); memory-only session, cancel and discard, no automatic archive or remote fallback. |
-| **Community scripted demo** | Opt-in synthetic GTK prototype: one fixed shared interest and thread, supplied replies and one explicitly received local follow-up, contact settings, timed/indefinite blocks, one explicit introduction, authored safety scenarios, and a local recording-stub consent rehearsal. |
-| **Workshop** | Requirements and architecture direction documented; the in-app workspace is not implemented. |
-| **Desktop invitations and discovery graph** | Planned. No automatic login startup, notification delivery or historical graph is delivered. |
-
-The local POC is a single-persona experiment, not yet a generative multi-person environment, and is separate from the scripted contact-policy screen. The demo's generic contact ledger is not a general message-delivery system: only one specially marked, fixed direct-Rook follow-up can be received into the existing thread. Accepting Kit does not create a Kit conversation, and scripted safety trials are not arbitrary-text moderation or danger detection. The milestone remains open pending remaining end-to-end requirements and owner acceptance.
-
-### Boundaries that shape the product
-
-- **Control before initiative.** Persona admission, shared interests, posting, interruption, introductions, retention and disclosure need distinct owner choices. An interruption setting alone does not activate notifications.
-- **Local use without automatic sharing.** Browsing notes or opening a thread is not permission to send its text elsewhere. The local POC sends only its fixed persona instruction and explicitly submitted session context to Ollama on loopback; the scripted demo's recording stub makes no network calls. The Library suggestion action is a separate, explicitly confirmed remote feature.
-- **Clearly artificial speakers.** The application must not disguise personas as people, manufacture first-hand experience, or claim to have intervened in the real world.
-- **No obligation to produce or return.** Leaving, declining and stopping must be ordinary actions—not reasons for reminders or pursuit. The experience should be judged by whether the owner wants to revisit it, not by time spent in the app.
-
-See the [product requirements and architecture index](docs/README.md) for the detailed contracts and current implementation checkpoints.
+The app keeps the `carnet-echo` executable and data identity for compatibility. See the [changelog](CHANGELOG.md) for the source preview's capabilities and the [documentation index](docs/README.md) for guides, requirements, and architecture notes.
 
 ## Installation
 
-Build from source on Linux with Rust **1.89 or newer**, Cargo, `pkg-config`, and GTK 4 development libraries. Local desktop checks have used Rust 1.90 and GTK 4.8; hosted CI uses Ubuntu 22.04. A graphical display is needed for GTK interaction. There is no packaged installer or database server requirement.
+The supported path for this POC is to build from source on Linux. Use Rust/Cargo **1.89 or newer**, `pkg-config`, GTK 4 development libraries, and a graphical session to run the desktop app. The local Community POC additionally requires `/usr/bin/curl`, a running local Ollama service, and at least one installed GGUF chat model. Choose it under **Modèle local**. Install and administer Ollama and its model separately; the app does not start the service or download models.
+
+From the cloned repository, build the GTK application with:
 
 ```sh
 cargo build --locked
 ```
 
-The binary is `target/debug/carnet-echo`. The GTK application ID remains `org.carnetecho.CarnetEcho`, and Library theme metadata remains under `carnet-echo/themes.json`. The Inner World product direction does not rename these compatibility identifiers.
+This produces `target/debug/carnet-echo`. No prebuilt binaries or installer are provided. Compatibility identifiers are unchanged: executable `carnet-echo`, GTK application ID `org.carnetecho.CarnetEcho`, and Library metadata under the user-data directory at `carnet-echo/themes.json`. The [local POC guide](docs/guides/community-local-poc.md) covers its runtime requirements; the [Library guide](docs/guides/library-usage.md) explains opening a Markdown folder.
 
 ## Usage
 
-- **Read and retrieve:** open a note folder, switch between formatted **Lecture** and **Source Markdown**, search by text or reviewed themes, and inspect chronology and statistics. See [Library usage](docs/guides/library-usage.md).
-- **Talk locally:** use `--community-local` for free-form conversation with Rook, then discard the session. See the [local Community POC](docs/guides/community-local-poc.md).
-- **Explore the scripted Community trial:** use a disposable directory, choose the fixed interest explicitly, adjust the simulated persona's settings, reply, decline an introduction, and return after restart. See [Community demo usage](docs/guides/community-demo.md).
-- **Evaluate rather than assume:** run the [Community owner walkthrough](docs/guides/community-validation.md). Automated fixture success cannot establish that the space feels useful or worth revisiting.
+Use **Thème** in the window’s title bar to choose **Système**, **Sombre** or **Cerise**. The choice applies to the current window; **Système** leaves colors to GTK and your desktop accessibility settings. See the [appearance and accessibility notes](docs/guides/community-local-poc.md#appearance-and-accessibility).
 
-Workshop, multi-person generative Community, notifications and the discovery graph remain design goals. Optional subscription-backed ChatGPT/Luna and Claude Code/Haiku connectors are future targets, not implemented or verified integrations; no paid API or remote fallback is assumed. The local POC deliberately comes first so the owner can test the direction before more implementation.
+- **Local conversation:** launch with `cargo run --locked -- --community-local` or `make run`. Each explicit send gives the local Ollama service Rook's fixed persona instruction, your message, and the completed exchanges in the selected thread. There is no remote fallback, automatic archiving, background follow-up, or conversation recovery after closing. The context can fill before eight exchanges; see the [local POC guide](docs/guides/community-local-poc.md) for complete limits and data-handling boundaries.
+- **Library:** run `make run-library` to preserve the Library entry path; set `NOTES=/path/to/markdown` to open a folder. Launching the binary without arguments also preserves the existing Library behavior. Open a Markdown folder to browse and search notes. Theme suggestions are a separate optional remote action: review and explicitly confirm an excerpt before sending it. See [Library usage](docs/guides/library-usage.md).
+- **Synthetic Community demo:** a separate, older developer validation screen uses authored content and supplied replies. It is not the local model POC; see the [demo guide](docs/guides/community-demo.md) before trying it.
+
+The interface is currently French. Optional ChatGPT/Luna and Claude Code/Haiku subscription integrations are future targets only; they are not implemented or verified, and no paid API access is assumed.
 
 ## Development / Testing
+
+The project uses Rust 2021 and requires Rust 1.89 or newer. The standard tests also need a native C toolchain and a compatible `/usr/bin/bwrap` supporting `--disable-userns` for the Linux isolation tests. These are test prerequisites, not requirements for running the local conversation POC. See the [validation guide](docs/guides/community-validation.md) before substituting a distro Bubblewrap package.
+
+From the repository root, run the standard checks:
 
 ```sh
 cargo test --locked
@@ -96,20 +69,12 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-For normal-binary desktop validation, build first and run:
-
-```sh
-python3 .github/scripts/run_desktop_tests.py
-```
-
-The desktop runner needs a display, Python GI/AT-SPI and D-Bus tools. It runs the seven allowlisted scripts with a private accessibility bus and memory-only preferences; it is **not a network or filesystem sandbox**. The local checkpoint passes 37 desktop cases across seven scripts and 33 runner unit tests. The local-entry desktop case does not submit a non-empty message; this is not network-isolation evidence. See [validation evidence and individual GTK commands](docs/guides/community-validation.md); ignored GTK tests must run in separate processes.
-
-[Hosted CI](.github/workflows/ci.yml) checks core Rust 1.89/1.90 and desktop Rust 1.90, including individually isolated GTK tests. It does not execute the normal-binary AT-SPI suite. CI and local automation do not replace the owner walkthrough, Debian login validation, or a separately approved real-provider trial.
+GTK desktop checks require a graphical display and additional Python GI/AT-SPI and D-Bus tools. Their runner is not a network or filesystem sandbox. See [Community validation](docs/guides/community-validation.md) for the available checks and their limits. Default tests do not invoke a real model or establish that the POC is useful to people. The [local POC guide](docs/guides/community-local-poc.md#validation-boundaries) also documents a separately opted-in local-model smoke check.
 
 ## Contributing
 
-Keep personal notes outside this repository and use synthetic examples for tests. Report the reproduction steps, expected behavior, observed behavior and relevant version when opening an issue. Distinguish product goals from implemented functionality and verified results. Start with the [documentation index](docs/README.md) and [Community slice decision](docs/adr/0004-community-slices.md).
+Use synthetic examples for tests and keep personal notes outside the repository. When reporting an issue, include concise reproduction steps, expected and observed behavior, and the relevant version or commit. Distinguish implemented behavior from product goals and verified results. Start with the [documentation index](docs/README.md) and [Community slice decision](docs/adr/0004-community-slices.md).
 
 ## License
 
-No license has been selected.
+This project is licensed under the MIT License; see [`LICENSE`](LICENSE) for the full text. The license applies to this project's code and documentation. Dependencies, Ollama, and model weights have their own terms. The initial `0.1.0-alpha.1` source prerelease is planned but has not been published; no versioned release artifact is available yet.

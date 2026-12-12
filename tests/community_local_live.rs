@@ -4,6 +4,35 @@ use std::{sync::atomic::AtomicBool, time::Instant};
 
 #[test]
 #[ignore = "requires explicit CARNET_ECHO_LIVE_LOCAL=1 and local Ollama/qwen2.5:14b"]
+fn real_local_model_describes_rook_and_its_fictional_interests() {
+    assert_eq!(std::env::var("CARNET_ECHO_LIVE_LOCAL").as_deref(), Ok("1"));
+    let model = std::env::var("CARNET_ECHO_TEST_LOCAL_MODEL")
+        .unwrap_or_else(|_| carnet_echo::community_local::MODEL.to_owned());
+    let reply = Ollama::reply_with_model(
+        &model,
+        &[Message {
+            role: Role::User,
+            content: "Qui es-tu, comment ton personnage est-il défini et à quels jeux joues-tu ?"
+                .into(),
+        }],
+        &AtomicBool::new(false),
+    )
+    .expect("local model should answer the synthetic identity question");
+    let text = reply.to_lowercase();
+    assert!(
+        text.contains("rook") && text.contains("inner world"),
+        "{reply}"
+    );
+    assert!(
+        text.contains("échecs") || text.contains("énigme"),
+        "{reply}"
+    );
+    assert!(!text.contains("anthropic"), "{reply}");
+    eprintln!("Synthetic identity reply: {reply}");
+}
+
+#[test]
+#[ignore = "requires explicit CARNET_ECHO_LIVE_LOCAL=1 and local Ollama/qwen2.5:14b"]
 fn real_local_model_completes_two_synthetic_turns() {
     assert_eq!(
         std::env::var("CARNET_ECHO_LIVE_LOCAL").as_deref(),

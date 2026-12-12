@@ -2033,6 +2033,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
             }
         }
     });
+    crate::theme::add_selector(&window);
     window.present();
 }
 

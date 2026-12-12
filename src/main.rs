@@ -1,6 +1,8 @@
 mod community_local_ui;
 mod community_ui;
 mod library_ui;
+mod markdown;
+mod theme;
 
 use carnet_echo::codex;
 use gtk::{glib, prelude::*};
@@ -56,6 +58,7 @@ fn main() -> glib::ExitCode {
         .build();
     app.connect_startup(|_| {
         if let Some(display) = gtk::gdk::Display::default() {
+            theme::install(&display);
             let css = gtk::CssProvider::new();
             css.load_from_data(".session-list row { margin: 3px 6px; border-radius: 10px; } .session-card { padding: 10px 12px; border: 1px solid alpha(currentColor, 0.20); border-radius: 10px; }");
             gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
