@@ -244,6 +244,27 @@ fn follow_up_availability(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ThreadVisibility {
+    content: bool,
+    replies: bool,
+    discard: bool,
+}
+
+fn thread_visibility(
+    thread_loaded: bool,
+    permitted: bool,
+    blocked: bool,
+    replied: bool,
+) -> ThreadVisibility {
+    let content = thread_loaded && permitted && !blocked;
+    ThreadVisibility {
+        content,
+        replies: content && !replied,
+        discard: content,
+    }
+}
+
 #[derive(Clone)]
 struct FollowUpRefresh {
     paths: ScenarioPaths,
@@ -255,9 +276,26 @@ struct FollowUpRefresh {
     scripted_status: gtk::Label,
     scripted_content: gtk::Label,
     scripted_guidance: gtk::Label,
+    scripted_restart: gtk::glib::WeakRef<gtk::Button>,
+    persona: gtk::Label,
+    opening: gtk::Label,
+    reply_label: gtk::Label,
+    status: gtk::Label,
+    replies: [gtk::Button; 3],
     follow_up: gtk::Label,
-    prepare: gtk::Button,
-    receive: gtk::Button,
+    prepare: gtk::glib::WeakRef<gtk::Button>,
+    receive: gtk::glib::WeakRef<gtk::Button>,
+    discard: gtk::Button,
+    admit: gtk::Button,
+    block_intent: Rc<std::cell::Cell<bool>>,
+    block: gtk::Button,
+    contact_controls: gtk::Button,
+    displayed_controls: Rc<RefCell<Option<ContactControlsView>>>,
+    settings: Rc<RefCell<Option<PersonaPolicy>>>,
+    interest: Rc<RefCell<Option<actions::InterestSelection>>>,
+    interest_status: gtk::Label,
+    enable_interest: gtk::Button,
+    disable_interest: gtk::Button,
 }
 
 fn refresh_follow_up_projection(refresh: &FollowUpRefresh) {
@@ -279,6 +317,26 @@ fn refresh_follow_up_projection(refresh: &FollowUpRefresh) {
             None
         }
     };
+    let interest_selection = actions::inspect_interest(&refresh.policy_path);
+    let interest_enabled = match interest_selection {
+        Ok(selection) => {
+            let enabled = selection.enabled();
+            refresh
+                .interest_status
+                .set_text(interest_status(Some(&selection)));
+            refresh.enable_interest.set_sensitive(!enabled);
+            refresh.disable_interest.set_sensitive(enabled);
+            *refresh.interest.borrow_mut() = Some(selection);
+            enabled
+        }
+        Err(error) => {
+            *refresh.interest.borrow_mut() = None;
+            refresh.interest_status.set_text(&policy_error(error));
+            refresh.enable_interest.set_sensitive(false);
+            refresh.disable_interest.set_sensitive(false);
+            false
+        }
+    };
     let (pending_id, queue_inspected) =
         match actions::inspect_daily_rituals_post(&refresh.policy_path) {
             Ok(id) => (id, true),
@@ -286,13 +344,21 @@ fn refresh_follow_up_projection(refresh: &FollowUpRefresh) {
         };
     refresh.displayed_id.set(pending_id);
     let policy = Policy::load(&refresh.policy_path).ok();
-    let current = policy
+    let controls = actions::inspect_contact_controls(&refresh.policy_path).ok();
+    let current = controls
         .as_ref()
-        .and_then(|policy| policy.get(PERSONA_ID).cloned());
-    let interest = actions::inspect_interest(&refresh.policy_path)
-        .ok()
-        .is_some_and(|selection| selection.enabled());
-    let permitted = interest && policy.as_ref().is_some_and(allowed);
+        .and_then(|view| view.policy().cloned())
+        .or_else(|| {
+            policy
+                .as_ref()
+                .and_then(|policy| policy.get(PERSONA_ID).cloned())
+        });
+    *refresh.displayed_controls.borrow_mut() = controls;
+    *refresh.settings.borrow_mut() = current.clone();
+    let permitted = interest_enabled && policy.as_ref().is_some_and(allowed);
+    let blocked = current
+        .as_ref()
+        .is_some_and(|settings| actively_blocked(settings.block, SystemTime::now()));
     let thread = if permitted {
         actions::inspect_existing_thread(
             &refresh.policy_path,
@@ -305,9 +371,53 @@ fn refresh_follow_up_projection(refresh: &FollowUpRefresh) {
     };
     *refresh.thread.borrow_mut() = thread.clone();
     let thread_loaded = thread.is_some() && scenario_status.is_some() && queue_inspected;
-    let blocked = current
-        .as_ref()
-        .is_some_and(|settings| actively_blocked(settings.block, SystemTime::now()));
+    let visibility = thread_visibility(
+        thread_loaded,
+        permitted,
+        blocked,
+        thread.as_ref().is_some_and(|thread| thread.reply.is_some()),
+    );
+    let (Some(prepare_button), Some(receive_button)) =
+        (refresh.prepare.upgrade(), refresh.receive.upgrade())
+    else {
+        return;
+    };
+    display_thread(
+        thread.as_ref().filter(|_| visibility.content),
+        &ThreadWidgets {
+            persona: &refresh.persona,
+            opening: &refresh.opening,
+            reply_label: &refresh.reply_label,
+            status: &refresh.status,
+            follow_up: &refresh.follow_up,
+            prepare_follow_up: &prepare_button,
+            receive_follow_up: &receive_button,
+            replies: &refresh.replies,
+        },
+        blocked,
+        current.as_ref(),
+    );
+    if !visibility.content {
+        refresh.opening.set_text("");
+        refresh.reply_label.set_text("");
+        refresh.follow_up.set_text("");
+        if !interest_enabled {
+            refresh
+                .status
+                .set_text("Rituels désactivés : le fil synthétique conservé est masqué.");
+        } else if !permitted {
+            refresh
+                .status
+                .set_text("Accès au fil fermé selon la politique actuelle.");
+        }
+    }
+    for reply in &refresh.replies {
+        reply.set_sensitive(visibility.replies);
+    }
+    refresh.discard.set_sensitive(visibility.discard);
+    let can_admit = policy.is_some() && current.as_ref().is_none_or(|settings| !settings.admitted);
+    refresh.admit.set_visible(can_admit);
+    refresh.admit.set_sensitive(can_admit);
     let slot_filled = thread
         .as_ref()
         .is_some_and(|thread| thread.follow_up().is_some());
@@ -318,28 +428,62 @@ fn refresh_follow_up_projection(refresh: &FollowUpRefresh) {
         blocked,
         slot_filled,
         pending_id,
-        scenario_status,
+        scenario_status.filter(|_| queue_inspected),
     );
-    refresh.prepare.set_sensitive(availability.prepare);
-    refresh.receive.set_sensitive(availability.receive);
-    if !thread_loaded || !permitted || blocked {
-        refresh.follow_up.set_text("");
-    } else if let Some(post) = thread.as_ref().and_then(Thread::follow_up) {
-        refresh.follow_up.set_text(&format!(
-            "Suivi reçu — {} ({}) : {} (identifiant local {}).",
-            current
-                .as_ref()
-                .map_or(NICKNAME, |settings| settings.nickname.as_str()),
-            post.author_id(),
-            post.text(),
-            post.queue_id()
-        ));
-    } else if pending_id.is_some() {
-        refresh.follow_up.set_text(
-            "Un suivi local est en attente. Aucun contenu n’est affiché avant sa réception explicite.",
-        );
+    if let Some(prepare) = refresh.prepare.upgrade() {
+        prepare.set_sensitive(availability.prepare);
+    }
+    if let Some(receive) = refresh.receive.upgrade() {
+        receive.set_sensitive(availability.receive);
+    }
+    if visibility.content {
+        if slot_filled {
+            if let Some(post) = thread.as_ref().and_then(Thread::follow_up) {
+                refresh.follow_up.set_text(&format!(
+                    "Suivi reçu — {} ({}) : {} (identifiant local {}).",
+                    current
+                        .as_ref()
+                        .map_or(NICKNAME, |settings| settings.nickname.as_str()),
+                    post.author_id(),
+                    post.text(),
+                    post.queue_id()
+                ));
+            }
+        } else if pending_id.is_some() {
+            refresh.follow_up.set_text(
+                "Un suivi local est en attente. Aucun contenu n’est affiché avant sa réception explicite.",
+            );
+        } else {
+            refresh.follow_up.set_text("Aucun suivi local en attente.");
+        }
+    }
+    refresh.block_intent.set(blocked);
+    refresh.block.set_label(if blocked {
+        "Débloquer la persona"
     } else {
-        refresh.follow_up.set_text("Aucun suivi local en attente.");
+        "Bloquer la persona"
+    });
+    let admitted = current.as_ref().is_some_and(|settings| settings.admitted);
+    refresh.block.set_visible(admitted);
+    refresh.block.set_sensitive(
+        refresh
+            .displayed_controls
+            .borrow()
+            .as_ref()
+            .and_then(|view| view.policy())
+            .is_some_and(|settings| settings.admitted),
+    );
+    refresh.contact_controls.set_visible(admitted);
+    refresh.contact_controls.set_sensitive(admitted);
+    if let Some(restart) = refresh.scripted_restart.upgrade() {
+        restart.set_sensitive(
+            permitted
+                && !blocked
+                && thread_loaded
+                && scenario_status.is_some_and(|status| {
+                    !matches!(status, ScenarioStatus::Idle | ScenarioStatus::Pending)
+                }),
+        );
     }
 }
 
@@ -1190,9 +1334,26 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         scripted_status: scripted_status_label.clone(),
         scripted_content: scripted_content.clone(),
         scripted_guidance: scripted_guidance.clone(),
+        scripted_restart: restart_scenario.downgrade(),
+        persona: persona.clone(),
+        opening: opening.clone(),
+        reply_label: reply_label.clone(),
+        status: status.clone(),
+        replies: replies.clone(),
         follow_up: follow_up.clone(),
-        prepare: prepare_follow_up.clone(),
-        receive: receive_follow_up.clone(),
+        prepare: prepare_follow_up.downgrade(),
+        receive: receive_follow_up.downgrade(),
+        discard: discard.clone(),
+        admit: admit.clone(),
+        block_intent: block_intent.clone(),
+        block: block.clone(),
+        contact_controls: contact_controls.clone(),
+        displayed_controls: displayed_controls.clone(),
+        settings: settings.clone(),
+        interest: interest.clone(),
+        interest_status: interest_status_label.clone(),
+        enable_interest: enable_interest.clone(),
+        disable_interest: disable_interest.clone(),
     };
 
     {
@@ -1880,6 +2041,28 @@ mod tests {
     use super::*;
     use carnet_echo::community::{queue, thread};
     use std::fs;
+
+    #[test]
+    fn fresh_revocation_hides_cached_thread_and_disables_thread_controls() {
+        let visibility = thread_visibility(true, false, false, false);
+        assert_eq!(
+            visibility,
+            ThreadVisibility {
+                content: false,
+                replies: false,
+                discard: false,
+            }
+        );
+        let allowed = thread_visibility(true, true, false, false);
+        assert_eq!(
+            allowed,
+            ThreadVisibility {
+                content: true,
+                replies: true,
+                discard: true,
+            }
+        );
+    }
 
     #[test]
     fn follow_up_offers_require_a_loaded_thread_and_safe_inspected_scenario() {
