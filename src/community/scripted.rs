@@ -4,8 +4,11 @@
 //! fresh posting rights, but content already returned to a caller cannot be recalled.
 //! Invalid records return `InvalidData`, unsafe targets `InvalidInput`, stale
 //! revisions or lock contention `WouldBlock`, and disallowed lifecycle changes
-//! `PermissionDenied`. Policy v3 and thread v1 formats remain unchanged.
-use super::{permissions::Policy, storage::DirectoryLock, thread, ContactBlocks};
+//! `PermissionDenied`. Scenario records retain their own schema.
+use super::{
+    actions::DAILY_RITUALS_POLICY_BASENAME, permissions::Policy, queue, storage::DirectoryLock,
+    thread, ContactBlocks,
+};
 use serde::{Deserialize, Serialize};
 use std::{fs, io, path::PathBuf, time::SystemTime};
 
@@ -114,11 +117,8 @@ fn load(
     guard.check_pair(&paths.thread, &paths.scenario)?;
     let policy = Policy::load_locked(&paths.policy, guard)?;
     let revision = ScenarioRevision([bytes(&paths.thread)?, bytes(&paths.scenario)?]);
-    if revision.0[0].is_some() {
-        thread::open_locked(&paths.thread, guard).map_err(|e| match e {
-            thread::ThreadError::Io(e) => e,
-            _ => invalid(),
-        })?;
+    if let Some(raw) = &revision.0[0] {
+        thread::decode(raw).map_err(|_| invalid())?;
     }
     let r = record(revision.0[1].as_deref())?;
     Ok((policy, revision, r))
@@ -133,10 +133,13 @@ fn view(revision: ScenarioRevision, r: &Record, policy: &Policy, at: SystemTime)
     }
 }
 fn save(paths: &ScenarioPaths, guard: &DirectoryLock, r: &Record) -> io::Result<()> {
+    replace(paths, guard, &serde_json::to_vec(r).map_err(|_| invalid())?)
+}
+fn replace(paths: &ScenarioPaths, guard: &DirectoryLock, bytes: &[u8]) -> io::Result<()> {
     guard.check(&paths.scenario)?;
     use io::Write;
     let mut tmp = tempfile::NamedTempFile::new_in(super::storage::parent(&paths.scenario))?;
-    tmp.write_all(&serde_json::to_vec(r).map_err(|_| invalid())?)?;
+    tmp.write_all(bytes)?;
     tmp.persist(&paths.scenario).map_err(|e| e.error)?;
     Ok(())
 }
@@ -150,20 +153,34 @@ pub fn inspect(paths: &ScenarioPaths, at: SystemTime) -> io::Result<ScenarioView
 /// Stop and danger ignore stale revisions, load current state, and need no posting
 /// right. All other commands compare exact thread/sidecar bytes. Policy changes
 /// do not cause revision conflicts: revocation before Show terminally suppresses.
-/// The result is returned only after the resulting sidecar has been replaced.
+/// Stop and danger persist cancellation of the marked daily-rituals post before
+/// replacing the shared sidecar. A policy save error prevents sidecar replacement
+/// but may already have consumed the ID. If the sidecar write fails, cancellation
+/// remains persisted. These files are not a single transaction.
 pub fn apply(
     paths: &ScenarioPaths,
     revision: &ScenarioRevision,
     command: ScenarioCommand,
     at: SystemTime,
 ) -> io::Result<ScenarioView> {
+    apply_with(paths, revision, command, at, Policy::save_locked, replace)
+}
+
+fn apply_with(
+    paths: &ScenarioPaths,
+    revision: &ScenarioRevision,
+    command: ScenarioCommand,
+    at: SystemTime,
+    save_policy: impl FnOnce(&mut Policy, &DirectoryLock) -> io::Result<()>,
+    replace_scenario: impl FnOnce(&ScenarioPaths, &DirectoryLock, &[u8]) -> io::Result<()>,
+) -> io::Result<ScenarioView> {
     let guard = DirectoryLock::acquire(&paths.policy)?;
-    let (policy, current, mut r) = load(paths, &guard)?;
-    if !matches!(
+    let (mut policy, mut current, mut r) = load(paths, &guard)?;
+    let safety = matches!(
         command,
         ScenarioCommand::Stop | ScenarioCommand::ImmediateDangerFixture
-    ) && *revision != current
-    {
+    );
+    if !safety && *revision != current {
         return Err(io::Error::from(io::ErrorKind::WouldBlock));
     }
     match command {
@@ -190,9 +207,29 @@ pub fn apply(
         ScenarioCommand::ImmediateDangerFixture => r.state = ScenarioStatus::DangerHelp,
         _ => {}
     }
-    save(paths, &guard, &r)?;
-    let (_, rev, _) = load(paths, &guard)?;
-    Ok(view(rev, &r, &policy, at))
+    let encoded = serde_json::to_vec(&r).map_err(|_| invalid())?;
+    if safety {
+        // The sidecar is shared by custom fixtures too. Their selected policy
+        // must not bypass cancellation in the authoritative sibling policy.
+        let authority = paths.scenario.with_file_name(DAILY_RITUALS_POLICY_BASENAME);
+        let mut sibling;
+        let queue_policy = if paths.policy.file_name() == authority.file_name() {
+            &mut policy
+        } else {
+            guard.check_pair(&authority, &paths.policy)?;
+            guard.check_pair(&authority, &paths.thread)?;
+            guard.check_pair(&authority, &paths.scenario)?;
+            sibling = Policy::load_locked(&authority, &guard)?;
+            &mut sibling
+        };
+        if queue::daily_rituals_id(queue_policy).is_some() {
+            queue::cancel_daily_rituals(queue_policy);
+            save_policy(queue_policy, &guard)?;
+        }
+    }
+    replace_scenario(paths, &guard, &encoded)?;
+    current.0[1] = Some(encoded);
+    Ok(view(current, &r, &policy, at))
 }
 /// Explicitly confirm a new idle trial; no content is generated or rearmed automatically.
 pub fn restart_trial(
@@ -254,4 +291,119 @@ pub(crate) fn disclosure_snapshot(
             ScenarioStatus::Stopped | ScenarioStatus::DangerHelp
         );
     Ok((view(revision, &record, &policy, at), eligible))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::community::{
+        actions::{self, DAILY_RITUALS_THREAD_BASENAME},
+        permissions::{PersonaBlock, PersonaPolicy, SharedInterest},
+    };
+    use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn safety_write_errors_do_not_report_success_or_resurrect_cancelled_id() {
+        for fail_policy_sync in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = ScenarioPaths {
+                policy: dir.path().join(DAILY_RITUALS_POLICY_BASENAME),
+                thread: dir.path().join(DAILY_RITUALS_THREAD_BASENAME),
+                scenario: dir.path().join("community-scripted.json"),
+            };
+            let mut policy = Policy::load(&paths.policy).unwrap();
+            policy.set(
+                thread::PERSONA_ID,
+                PersonaPolicy {
+                    nickname: "Rook".into(),
+                    admitted: true,
+                    may_post: true,
+                    may_interrupt: false,
+                    block: PersonaBlock::None,
+                },
+            );
+            policy.set_interest_enabled(SharedInterest::DailyRituals, true);
+            policy.save().unwrap();
+            thread::open(&paths.thread).unwrap();
+            let id = actions::enqueue_daily_rituals_post(&paths.policy, &paths.thread, UNIX_EPOCH)
+                .unwrap();
+            let idle = inspect(&paths, UNIX_EPOCH).unwrap();
+            let pending = apply(
+                &paths,
+                &idle.revision,
+                ScenarioCommand::Start(ScriptedReply::ConstructiveCritique),
+                UNIX_EPOCH,
+            )
+            .unwrap();
+            let old = fs::read(&paths.scenario).unwrap();
+            let old_thread = fs::read(&paths.thread).unwrap();
+            let failed = apply_with(
+                &paths,
+                &idle.revision,
+                ScenarioCommand::Stop,
+                UNIX_EPOCH,
+                |policy, guard| {
+                    if fail_policy_sync {
+                        policy.save_with_test_directory_sync(guard, |_| {
+                            assert_eq!(
+                                queue::daily_rituals_id(&Policy::load_locked(
+                                    &paths.policy,
+                                    guard
+                                )?),
+                                None
+                            );
+                            assert_eq!(fs::read(&paths.scenario)?, old);
+                            Err(io::Error::other("policy directory sync failed"))
+                        })
+                    } else {
+                        policy.save_locked(guard)
+                    }
+                },
+                |paths, guard, next| {
+                    assert!(
+                        !fail_policy_sync,
+                        "must not replace sidecar after policy error"
+                    );
+                    assert_eq!(
+                        queue::daily_rituals_id(&Policy::load_locked(&paths.policy, guard)?),
+                        None
+                    );
+                    assert_eq!(record(Some(next))?.state, ScenarioStatus::Stopped);
+                    Err(io::Error::other("sidecar replacement failed"))
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                failed.to_string(),
+                if fail_policy_sync {
+                    "policy directory sync failed"
+                } else {
+                    "sidecar replacement failed"
+                }
+            );
+            assert_eq!(fs::read(&paths.scenario).unwrap(), old);
+            assert_eq!(fs::read(&paths.thread).unwrap(), old_thread);
+            assert_eq!(
+                inspect(&paths, UNIX_EPOCH).unwrap().revision,
+                pending.revision
+            );
+            let policy_after = fs::read(&paths.policy).unwrap();
+            let stopped = apply_with(
+                &paths,
+                &idle.revision,
+                ScenarioCommand::Stop,
+                UNIX_EPOCH,
+                |_, _| panic!("no marked post remains; must not write policy again"),
+                replace,
+            )
+            .unwrap();
+            assert_eq!(fs::read(&paths.policy).unwrap(), policy_after);
+            restart_trial(&paths, &stopped.revision, UNIX_EPOCH).unwrap();
+            assert!(matches!(
+                actions::deliver_daily_rituals_post(&paths.policy, &paths.thread, id, UNIX_EPOCH)
+                    .unwrap(),
+                actions::DailyRitualsDeliveryOutcome::NotPending
+            ));
+        }
+    }
 }
