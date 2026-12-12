@@ -4,7 +4,7 @@ This trial tests one question: **is a conversation with a clearly artificial, fa
 
 ## Start a conversation
 
-Requirements: a Linux graphical session, the [Rust/GTK build dependencies](../../README.md#installation), `/usr/bin/curl`, and a running local Ollama service with **`qwen2.5:14b` already installed**. Check availability with `ollama list`. The app does not start the service or download models. Model installation and service administration remain outside the app.
+Requirements: a Linux graphical session, the [Rust/GTK build dependencies](../../README.md#installation), `/usr/bin/curl`, and a running local Ollama service with an installed GGUF chat model. **`qwen2.5:14b`** is the default when available. Check availability with `ollama list`. The app does not start the service or download models. Model installation and service administration remain outside the app.
 
 From the repository root:
 
@@ -12,7 +12,7 @@ From the repository root:
 cargo run --locked -- --community-local
 ```
 
-Or, after `cargo build --locked`:
+The repository also provides `make run` as a shortcut for the same POC entry. After `cargo build --locked`, you can launch the built binary directly:
 
 ```sh
 ./target/debug/carnet-echo --community-local
@@ -20,17 +20,29 @@ Or, after `cargo build --locked`:
 
 No directory argument is accepted. Launching without arguments still opens the Library; `--community-demo <directory>` still opens the persistent synthetic validation screen.
 
-1. Read the local-model and session-discard notice. Rook is an artificial persona whose starting interest is everyday rituals, not a real person or a professional adviser.
-2. Write freely in **Votre message** and choose **Envoyer**. For example: “J’aimerais trouver un petit rituel pour passer du travail au temps libre, sans en faire une nouvelle obligation.”
-3. Wait for the complete reply. The composer is temporarily read-only during generation; output is not streamed. You can disagree or change direction in your next message.
-4. Choose **Annuler** to stop waiting. The submitted draft remains available for editing after request cleanup. A failed or cancelled exchange is not added to the context of later messages.
-5. Choose **Nouvelle conversation** to discard the current conversation and draft. During generation, cancel first and wait for cleanup. **Quitter** or closing the window cancels an active request and discards the session.
+1. Read the short local-session notice. Hover over **Rook** for an introduction, or open **À propos de Rook** with the mouse or keyboard. Rook is an artificial persona, not a real person or a professional adviser.
+2. Write freely in **Votre message** and press **Enter** or choose **Envoyer**. Press **Shift+Enter** to add a line break. Uncheck **Envoyer avec Entrée** to make Enter insert a line break instead; the checkbox applies to the current window. For example: “J’aimerais trouver un petit rituel pour passer du travail au temps libre, sans en faire une nouvelle obligation.”
+3. Your message appears immediately in the transcript with a notice that Rook is preparing a reply. The notice is replaced by the complete reply. Rook’s Markdown is formatted without loading linked resources. The transcript scrolls to the start of the latest reply; if more text is below, **Voir la suite ↓** advances by roughly one page. Rook’s cards sit on the left and yours on the right, with bold speaker labels. The Sombre and Cerise themes also distinguish the cards by tint. Text can be selected within each card, and your own messages are displayed as typed. The composer is temporarily read-only during generation; output is not streamed. You can disagree or change direction in your next message.
+4. Choose **Annuler** to stop waiting. The submitted draft remains available for editing after request cleanup. If the request fails or is cancelled, the pending turn disappears from the transcript and returns to the composer as a draft. It is not added to the context of later messages.
+5. Choose **Nouvelle conversation** to open a blank thread without losing the current one. Use the selector next to **Conversation** to return to another thread. Each thread keeps its own draft and completed exchanges in memory. Use **Supprimer ce fil…** to explicitly discard a thread. While Rook is replying, wait for the reply or cancel and wait for cleanup before switching, creating, or deleting a thread. **Quitter** or closing the window cancels an active request and discards all threads in that window.
 
 There is no automatic opening message, background follow-up, introduction, notification or obligation to return. Requests begin only with **Envoyer**.
 
+## Appearance and accessibility
+
+**Thème** in the title bar offers **Système** (default), **Sombre** (slate with cool blue accents), and **Cerise** (pale rose with raspberry accents). Switch at any time without interrupting the conversation. The choice is per window and is not saved. System mode leaves the palette to GTK, including a high-contrast desktop theme; the title bar, window controls, and native dialogs keep their system styling.
+
+Both custom palettes preserve native controls, keyboard navigation and the desktop font setting. They use a visible focus outline and a leading bar for selected list rows, so selection is not conveyed by hue alone. Palette tests target at least 7:1 for the defined text pairs and 3:1 for the tested focus and control-border pairs, based on the [W3C contrast guidance](https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html) and [visible-focus guidance](https://www.w3.org/WAI/WCAG22/Understanding/focus-visible.html). GTK applies the styles via a scoped [CSS provider](https://docs.gtk.org/gtk4/class.CssProvider.html); the app does not change desktop preferences. These checks are not a full accessibility audit.
+
+## Choose a local model
+
+Open **Modèle : …** beside Rook, then use **Modèle local** to choose an installed model for subsequent sends in this window. **Actualiser les modèles** reloads Ollama’s inventory after an installation or removal. The model cannot change during a request. Switching models does not clear a thread; start a new one to compare models without sharing earlier turns as context. The choice is not saved across launches. No model is downloaded or chosen as a fallback.
+
+The app lists installed GGUF candidates on startup and checks local GGUF text-generation capability before each send. It excludes cloud tags and metadata that indicates a remote model. This check trusts the local Ollama daemon; do not map local model names to remote aliases. Loopback and the metadata check do not enforce offline inference: the daemon can resolve a model name again when chat starts. For offline use, [disable Ollama cloud features](https://docs.ollama.com/faq#how-do-i-disable-ollama-s-cloud-features) on the daemon and use a trusted local configuration.
+
 ## What is sent and kept
 
-Each send goes directly to **`http://127.0.0.1:11434/api/chat`**, bypassing HTTP proxy settings and curl configuration. The request contains Rook's fixed French persona instruction, the completed exchanges in this window, and the message you explicitly send. There are no tools, Library excerpts, filesystem browsing, credentials, remote connectors, automatic retries or provider fallback.
+Model inventory (`/api/tags`) and inspection (`/api/show`) send no conversation text. Chat goes directly to **`http://127.0.0.1:11434/api/chat`**, bypassing HTTP proxy settings and curl configuration. The request contains Rook's French persona instruction with the selected model name, the completed exchanges in the active thread, and the message you explicitly send. There are no tools, Library excerpts, filesystem browsing, credentials, remote connectors, automatic retries or provider fallback.
 
 The app does not intentionally write a conversation, draft or session history to disk. A new window or a restart starts empty. No transcript is automatically archived to the Library, and there is no recovery after closing. Clearing or closing releases application-held text; this is **not secure memory erasure**. The Ollama daemon is a separate process: its logging/configuration, OS swap and crash dumps are outside this app's retention guarantee. A loopback address does not authenticate the listening service or establish how it is configured.
 
@@ -39,13 +51,14 @@ Cancellation terminates and reaps the local curl client before normal app shutdo
 ## Trial limits and troubleshooting
 
 - One active request per window; no concurrent Send while cancellation is being cleaned up.
-- At most **8 completed exchanges**, **4,096 UTF-8 bytes per user message**, and **24 KiB for the serialized request**, including history and instructions. The context limit may be reached before exchange 8. Shorten the message or start a new conversation; history is never silently truncated.
+- Up to **12 conversations per window**. Each send uses only the current thread’s completed exchanges, never another thread or its draft.
+- At most **8 completed exchanges per thread**, **4,096 UTF-8 bytes per user message**, and **24 KiB for the serialized request**, including history and instructions. The context limit may be reached before exchange 8. Shorten the message or start a new conversation; history is never silently truncated.
 - At most **512 generated tokens**, **16 KiB reply text** and **128 KiB captured response**. Long replies may end at the token limit.
 - A **120-second total request deadline** and **5-second connection timeout**. First model loading may be slow. The app does not retry automatically.
 - If unavailable, check the local Ollama service, `ollama list`, and `/usr/bin/curl`. There is no automatic remote fallback or model download.
 - If context is too large, an unchanged retry will not help. Edit the draft or start again. On a request error the draft stays visible.
 
-The initial model choice is intentionally fixed for this POC. Future optional ChatGPT/Luna and Claude Code/Haiku subscription connectors are requested, **not implemented or verified integrations**. They must be separately selected and approved; local mode never silently sends to them. A subscription is not assumed to include a paid API key or arbitrary API access.
+Future optional ChatGPT/Luna and Claude Code/Haiku subscription connectors are requested, **not implemented or verified integrations**. They must be separately selected and approved; local mode never silently sends to them. A subscription is not assumed to include a paid API key or arbitrary API access.
 
 ## Give useful feedback, then pause
 
@@ -61,7 +74,7 @@ Technical readiness and passing tests do not establish product usefulness. After
 
 ## Validation boundaries
 
-The default Rust tests use synthetic requests and fake processes/loopback HTTP listeners; they do not call Ollama. Ignored GTK tests inject a fake engine and run one test per process. The normal-binary desktop check exercises entry, disclosure, unsent-draft discard and blank restart without calling a model:
+The default Rust tests use synthetic requests and fake processes/loopback HTTP listeners; they do not call Ollama. Ignored GTK tests inject a fake engine and run one test per process. The normal-binary desktop check exercises entry, disclosure, creation of a blank thread and restart without drafts without calling a model:
 
 ```sh
 cargo build --locked

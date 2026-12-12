@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The only supported local model; it must already be installed in Ollama.
+/// The default model; it must already be installed in Ollama.
 pub const MODEL: &str = "qwen2.5:14b";
 /// Maximum UTF-8 bytes in any user turn.
 pub const MAX_USER_BYTES: usize = 4096;
@@ -17,16 +17,33 @@ pub const MAX_USER_BYTES: usize = 4096;
 pub const MAX_EXCHANGES: usize = 8;
 const MAX_REQUEST: usize = 24 * 1024;
 const MAX_RESPONSE: usize = 128 * 1024;
+const MAX_METADATA: usize = 1024 * 1024;
 const MAX_OUTPUT: usize = 16 * 1024;
 const CANCELLED: &str = "Conversation annulée.";
 const TIMEOUT: &str = "Ollama a dépassé le délai de réponse.";
 const TRANSPORT: &str = "Échange impossible avec Ollama. Vérifiez le service local.";
 const HTTP_ERROR: &str =
-    "Ollama a refusé la requête. Vérifiez que qwen2.5:14b est installé localement.";
+    "Ollama a refusé la requête. Vérifiez que le modèle choisi est installé localement.";
 const INVALID: &str = "Réponse Ollama invalide ou incomplète.";
 const RESPONSE_LIMIT: &str = "La réponse Ollama dépasse la taille autorisée.";
 const REQUEST_LIMIT: &str = "La conversation est trop volumineuse. Raccourcissez votre message ou commencez une nouvelle conversation.";
-const SYSTEM_PROMPT: &str = "Tu es Rook, un personnage conversationnel artificiel. Réponds en français, avec un ton chaleureux et constructif, au sujet des rituels du quotidien. Sois clair sur ta nature artificielle et ne prétends jamais avoir vécu des expériences réelles. Propose des pistes sans jugement, insistance ni pression. N’utilise aucun outil et ne prétends pas pouvoir agir en dehors de cette conversation.";
+const SYSTEM_PROMPT: &str = concat!(
+    "Tu incarnes Rook, le personnage conversationnel de l’application de bureau Inner World. ",
+    "Inner World est ici une application de conversation, pas un jeu vidéo ni un univers fictif. ",
+    "Rook est artificiel et n’est pas un assistant généraliste. ",
+    "Rook est calme, curieux et un peu joueur. Ses centres d’intérêt sont les petits rituels ",
+    "du quotidien et les jeux de réflexion, notamment les échecs et les énigmes de logique. ",
+    "Ces goûts font partie de sa fiche fictive : Rook ne joue pas réellement et n’a ni souvenirs ",
+    "ni expériences personnelles. Ne raconte pas de parties inventées, même dans Inner World. ",
+    "À la question « À quoi joues-tu ? », réponds par exemple : « Je ne joue pas moi-même, ",
+    "mais les échecs et les énigmes de logique font partie des intérêts de mon personnage. »\n\n",
+    "Si on te demande qui tu es, décris d’abord Rook et ses intérêts concrets. ",
+    "Distingue toujours le personnage d’Inner World du modèle exécuté localement via Ollama. ",
+    "N’invente pas de créateur ou d’affiliation pour Rook et ne te présente pas comme un autre assistant.\n\n",
+    "Réponds en français, avec un ton chaleureux et constructif, sans jugement ni pression. ",
+    "Suis le sujet proposé par ton interlocuteur sans tout ramener aux rituels. ",
+    "N’utilise aucun outil et ne prétends pas pouvoir agir en dehors de cette conversation.",
+);
 
 /// Speaker of an explicit turn. System instructions are owned by the engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,10 +71,94 @@ pub struct Ollama;
 
 impl ChatEngine for Ollama {
     fn reply(&self, history: &[Message], cancel: &AtomicBool) -> Result<String, String> {
+        Self::reply_with_model(MODEL, history, cancel)
+    }
+}
+
+impl Ollama {
+    /// Lists installed GGUF candidates on the fixed local daemon without sending chat text.
+    pub fn installed_models() -> Result<Vec<String>, String> {
+        let cmd = curl_command("http://127.0.0.1:11434/api/tags", false, "5");
+        let bytes = run_http(
+            cmd,
+            b"",
+            &AtomicBool::new(false),
+            Instant::now() + Duration::from_secs(5),
+            MAX_METADATA,
+        )?;
+        parse_models(&bytes)
+    }
+
+    /// Checks the selected model's metadata before making a local chat request.
+    pub fn reply_with_model(
+        model: &str,
+        history: &[Message],
+        cancel: &AtomicBool,
+    ) -> Result<String, String> {
         let deadline = Instant::now() + Duration::from_secs(120);
         check_cancel(cancel)?;
-        let body = request(history)?;
+        let body = request_for_model(model, history)?;
+        let metadata = run_http(
+            curl_command("http://127.0.0.1:11434/api/show", true, "5"),
+            &serde_json::to_vec(&json!({"model": model})).map_err(|_| INVALID)?,
+            cancel,
+            Instant::now() + Duration::from_secs(5),
+            MAX_METADATA,
+        )?;
+        validate_model_metadata(&metadata)?;
         run(curl(), &body, cancel, deadline)
+    }
+}
+
+fn local_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    !name.is_empty()
+        && name.len() <= 160
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && !name.contains("..")
+        && !name.contains("//")
+        && !lower.ends_with(":cloud")
+        && !lower.ends_with("-cloud")
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.:/".contains(&c))
+}
+
+fn local_gguf(model: &Value) -> bool {
+    model["details"]["format"] == "gguf"
+        && ["remote_host", "remote_model"].iter().all(|key| {
+            model
+                .get(key)
+                .is_none_or(|value| value.as_str() == Some(""))
+        })
+}
+
+fn parse_models(bytes: &[u8]) -> Result<Vec<String>, String> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
+    let mut names: Vec<_> = value["models"]
+        .as_array()
+        .ok_or(INVALID)?
+        .iter()
+        .filter(|model| local_gguf(model))
+        .filter_map(|model| model["name"].as_str())
+        .filter(|name| local_name(name))
+        .map(str::to_owned)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    Ok(names)
+}
+
+fn validate_model_metadata(bytes: &[u8]) -> Result<(), String> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
+    if local_gguf(&value)
+        && value["capabilities"]
+            .as_array()
+            .is_some_and(|caps| caps.iter().any(|cap| cap == "completion"))
+    {
+        Ok(())
+    } else {
+        Err("Ce modèle n’est pas un modèle conversationnel GGUF local.".into())
     }
 }
 
@@ -66,31 +167,45 @@ fn curl() -> Command {
 }
 
 fn curl_to(url: &str) -> Command {
+    curl_command(url, true, "120")
+}
+
+fn curl_command(url: &str, post: bool, max_time: &str) -> Command {
     let mut cmd = Command::new("/usr/bin/curl");
     cmd.env_clear().args([
         "-q", // Must come first: do not read curl configuration files.
         "--silent",
         "--fail",
         "--max-time",
-        "120",
+        max_time,
         "--connect-timeout",
         "5",
         "--noproxy",
         "*",
         "--proto",
         "=http",
-        "--header",
-        "Content-Type: application/json",
-        "--data-binary",
-        "@-",
-        "--write-out",
-        "%{http_code}",
-        url,
     ]);
+    if post {
+        cmd.args([
+            "--header",
+            "Content-Type: application/json",
+            "--data-binary",
+            "@-",
+        ]);
+    }
+    cmd.args(["--write-out", "%{http_code}", url]);
     cmd
 }
 
+#[cfg(test)]
 fn request(history: &[Message]) -> Result<Vec<u8>, String> {
+    request_for_model(MODEL, history)
+}
+
+fn request_for_model(model: &str, history: &[Message]) -> Result<Vec<u8>, String> {
+    if !local_name(model) {
+        return Err("Nom de modèle local invalide.".into());
+    }
     const ORDER: &str = "La conversation doit alterner utilisateur et assistant, avec un message utilisateur en dernier.";
     if history.len() > MAX_EXCHANGES * 2 - 1 {
         return Err(REQUEST_LIMIT.into());
@@ -99,7 +214,9 @@ fn request(history: &[Message]) -> Result<Vec<u8>, String> {
         return Err(ORDER.into());
     }
     let mut total = 0;
-    let mut messages = vec![json!({"role":"system", "content":SYSTEM_PROMPT})];
+    let mut messages = vec![
+        json!({"role":"system", "content":format!("{SYSTEM_PROMPT} Modèle local sélectionné : {model}.")}),
+    ];
     for (i, message) in history.iter().enumerate() {
         let (role, limit) = match (i % 2, &message.role) {
             (0, Role::User) => ("user", MAX_USER_BYTES),
@@ -119,7 +236,7 @@ fn request(history: &[Message]) -> Result<Vec<u8>, String> {
         messages.push(json!({"role":role, "content":message.content}));
     }
     let body = serde_json::to_vec(&json!({
-        "model": MODEL, "stream": false, "options": {"num_predict":512}, "messages": messages,
+        "model": model, "stream": false, "think": false, "options": {"num_predict":512}, "messages": messages,
     }))
     .map_err(|_| "Impossible de préparer la conversation.")?;
     if body.len() > MAX_REQUEST {
@@ -164,11 +281,21 @@ fn nonblocking_pair() -> io::Result<(UnixStream, Stdio)> {
 }
 
 fn run(
+    cmd: Command,
+    input: &[u8],
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<String, String> {
+    response(&run_http(cmd, input, cancel, deadline, MAX_RESPONSE)?)
+}
+
+fn run_http(
     mut cmd: Command,
     mut input: &[u8],
     cancel: &AtomicBool,
     deadline: Instant,
-) -> Result<String, String> {
+    byte_limit: usize,
+) -> Result<Vec<u8>, String> {
     check_cancel(cancel)?;
     if Instant::now() >= deadline {
         return Err(TIMEOUT.into());
@@ -215,7 +342,7 @@ fn run(
             let eof = match reader.read(&mut buf) {
                 Ok(0) => true,
                 Ok(n) => {
-                    if bytes.len() + n > MAX_RESPONSE {
+                    if bytes.len() + n > byte_limit {
                         return Err(RESPONSE_LIMIT.into());
                     }
                     bytes.extend_from_slice(&buf[..n]);
@@ -247,7 +374,7 @@ fn run(
                     if status[0] != b'2' || !status.iter().all(u8::is_ascii_digit) {
                         return Err(HTTP_ERROR.into());
                     }
-                    return response(body);
+                    return Ok(body.to_vec());
                 }
             }
             thread::sleep(Duration::from_millis(5));
@@ -287,6 +414,48 @@ mod tests {
     }
 
     #[test]
+    fn installed_catalog_excludes_remote_entries_and_cloud_names() {
+        let entry = |name| json!({"name":name,"details":{"format":"gguf"}});
+        let mut alias = entry("looks-local:latest");
+        alias["remote_model"] = json!("remote");
+        let mut remote_host = entry("another-alias:latest");
+        remote_host["remote_host"] = json!("https://example.test");
+        let data = json!({"models":[entry("qwen3:14b"), alias, remote_host,
+            entry("qwen3:14b"), entry("qwen3:cloud"), entry("x:14b-cloud"),
+            entry("team/model:v1"), entry("https://example.test/model")]});
+        assert_eq!(
+            parse_models(&serde_json::to_vec(&data).unwrap()).unwrap(),
+            ["qwen3:14b", "team/model:v1"]
+        );
+        assert!(parse_models(b"{}").is_err());
+    }
+
+    #[test]
+    fn selected_model_must_be_local_text_and_is_used_in_the_payload() {
+        let local = json!({"details":{"format":"gguf"}, "capabilities":["completion"]});
+        assert!(validate_model_metadata(&serde_json::to_vec(&local).unwrap()).is_ok());
+        for (key, value) in [
+            ("remote_host", json!("https://example.test")),
+            ("remote_model", json!("cloud")),
+            ("capabilities", json!(["embedding"])),
+        ] {
+            let mut denied = local.clone();
+            denied[key] = value;
+            assert!(validate_model_metadata(&serde_json::to_vec(&denied).unwrap()).is_err());
+        }
+        let history = [message(Role::User, "Bonjour")];
+        let body: Value =
+            serde_json::from_slice(&request_for_model("qwen3:14b", &history).unwrap()).unwrap();
+        assert_eq!(body["model"], "qwen3:14b");
+        assert_eq!(body["think"], false);
+        assert!(body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("qwen3:14b"));
+        assert!(request_for_model("qwen3:cloud", &history).is_err());
+    }
+
+    #[test]
     fn sends_only_explicit_turns_and_one_rook_prompt() {
         let history = [
             message(Role::User, "Premier rituel"),
@@ -297,10 +466,13 @@ mod tests {
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 4);
         assert_eq!(messages[0]["role"], "system");
-        assert!(messages[0]["content"].as_str().unwrap().contains("Rook"));
+        let persona = messages[0]["content"].as_str().unwrap();
+        for anchor in ["Rook", "Inner World", "qwen2.5:14b", "jeux de réflexion"] {
+            assert!(persona.contains(anchor), "missing persona detail: {anchor}");
+        }
         assert_eq!(
             body,
-            json!({"model": MODEL, "stream": false, "options": {"num_predict":512}, "messages": [messages[0], {"role":"user","content":"Premier rituel"}, {"role":"assistant","content":"On en parle ?"}, {"role":"user","content":"Oui"}]})
+            json!({"model": MODEL, "stream": false, "think": false, "options": {"num_predict":512}, "messages": [messages[0], {"role":"user","content":"Premier rituel"}, {"role":"assistant","content":"On en parle ?"}, {"role":"user","content":"Oui"}]})
         );
     }
 
@@ -386,6 +558,31 @@ mod tests {
                 "%{http_code}",
                 "http://127.0.0.1:11434/api/chat",
             ]
+        );
+    }
+
+    #[test]
+    fn metadata_budget_accepts_large_model_details_but_remains_bounded() {
+        let cancel = AtomicBool::new(false);
+        let deadline = || Instant::now() + Duration::from_secs(3);
+        let fixture = format!(
+            r#"printf '%s' '{{"details":{{"format":"gguf"}},"capabilities":["completion"],"template":"'; /usr/bin/head -c {} /dev/zero | /usr/bin/tr '\000' x; printf '%s' '"}}200'"#,
+            MAX_RESPONSE + 1
+        );
+        let metadata = run_http(fake(&fixture), b"", &cancel, deadline(), MAX_METADATA).unwrap();
+        assert!(metadata.len() > MAX_RESPONSE);
+        assert!(validate_model_metadata(&metadata).is_ok());
+        assert_eq!(
+            run_http(fake(&fixture), b"", &cancel, deadline(), MAX_RESPONSE).unwrap_err(),
+            RESPONSE_LIMIT
+        );
+        let oversized = fake(&format!(
+            "exec /usr/bin/head -c {} /dev/zero",
+            MAX_METADATA + 1
+        ));
+        assert_eq!(
+            run_http(oversized, b"", &cancel, deadline(), MAX_METADATA).unwrap_err(),
+            RESPONSE_LIMIT
         );
     }
 
@@ -501,7 +698,7 @@ mod tests {
                     .any(|line| line == "content-type: application/json"));
                 assert_eq!(
                     body,
-                    json!({"model":MODEL, "stream":false, "options":{"num_predict":512}, "messages":[{"role":"system", "content":SYSTEM_PROMPT}, {"role":"user", "content":"Mon rituel du matin"}]})
+                    json!({"model":MODEL, "stream":false, "think":false, "options":{"num_predict":512}, "messages":[{"role":"system", "content":format!("{SYSTEM_PROMPT} Modèle local sélectionné : {MODEL}.")}, {"role":"user", "content":"Mon rituel du matin"}]})
                 );
                 write!(
                     stream,

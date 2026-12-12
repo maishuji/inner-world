@@ -91,37 +91,35 @@ class CommunityLocal(unittest.TestCase):
                         ui = self._UI(process, diagnostics)
                         window = ui.wait(lambda: ui.find("frame", WINDOW_TITLE))
                         disclosure = ui.text(window)
-                        for phrase in ("Rook est une persona artificielle, pas une personne réelle.",
-                                       "Cette conversation reste en mémoire de session",
-                                       "sera perdue à la fermeture",
-                                       "Aucune bibliothèque Carnet Echo",
-                                       "aucun fournisseur distant",
-                                       "Rien n’est envoyé avant que vous choisissiez Envoyer"):
+                        for phrase in ("Persona artificielle", "effacée à la fermeture",
+                                       "Aucun accès à la Library",
+                                       "Seul Envoyer transmet du texte à Ollama"):
                             self.assertIn(phrase, disclosure)
+                        self.assertIsNotNone(ui.find(None, "À propos de Rook"))
 
-                        transcript = ui.find("text", "Transcription de la conversation")
+                        transcript = ui.find(None, "Transcription de la conversation")
                         composer = ui.find("text", "Composer un message")
                         self.assertIsNotNone(transcript, "accessible transcript must be present")
                         self.assertIsNotNone(composer, "accessible message composer must be present")
                         for name in ("Envoyer le message à Rook",
                                      "Annuler la génération en cours",
-                                     "Effacer et commencer une nouvelle conversation",
+                                     "Nouvelle conversation",
                                      "Quitter Carnet Echo"):
                             self.assertIsNotNone(ui.find("push button", name),
                                                  f"accessible button {name!r} must be present")
 
                         self.assertTrue(ui.click("Envoyer le message à Rook"))
                         ui.wait(lambda: ui.find_label("Écrivez un message avant de l’envoyer."))
-                        self.assertEqual(ui.editable_text(transcript), "")
+                        self.assertEqual(transcript.get_child_count(), 0)
                         self.assertEqual(ui.editable_text(composer), "")
 
                         self.assertTrue(composer.get_editable_text_iface().set_text_contents(DRAFT))
                         self.assertEqual(ui.editable_text(composer), DRAFT)
-                        self.assertEqual(ui.editable_text(transcript), "", "draft must not become a turn")
-                        self.assertTrue(ui.click("Effacer et commencer une nouvelle conversation"))
-                        ui.wait(lambda: ui.find_label("Nouvelle conversation. Rien n’a été envoyé."))
-                        self.assertEqual(ui.editable_text(composer), "", "New must discard draft")
-                        self.assertEqual(ui.editable_text(transcript), "")
+                        self.assertEqual(transcript.get_child_count(), 0, "draft must not become a turn")
+                        self.assertTrue(ui.click("Nouvelle conversation"))
+                        ui.wait(lambda: ui.find_label("Conversation en mémoire. Aucun envoi automatique."))
+                        self.assertEqual(ui.editable_text(composer), "", "New must open with an empty draft")
+                        self.assertEqual(transcript.get_child_count(), 0)
                         self.assertTrue(composer.get_editable_text_iface().set_text_contents(DRAFT))
                         self.assertTrue(ui.click("Quitter Carnet Echo"))
                         self.assertEqual(process.wait(timeout=5), 0)
@@ -165,7 +163,7 @@ class CommunityLocal(unittest.TestCase):
 
         def find(self, role, name=None):
             return next((node for node in descendants(self.app)
-                         if node.get_role_name() == role
+                         if (role is None or node.get_role_name() == role)
                          and (name is None or node.get_name() == name)), None)
 
         def find_label(self, fragment):

@@ -1,5 +1,4 @@
-#[path = "markdown.rs"]
-mod markdown;
+use crate::markdown;
 
 use carnet_echo::library::{self, Note};
 use gtk::{glib, prelude::*};
@@ -832,6 +831,7 @@ pub(crate) fn build(
         });
         chooser.show();
     });
+    crate::theme::add_selector(&ui.win);
     ui.win.present();
     if let Some(root) = initial {
         ui.open(root);
