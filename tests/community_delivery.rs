@@ -4,7 +4,7 @@ use std::fs;
 #[test]
 fn v5_policy_reads_without_rewriting() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("policy.json");
+    let path = dir.path().join(DAILY_RITUALS_POLICY_BASENAME);
     let mut policy = Policy::load(&path).unwrap();
     policy.save().unwrap();
     let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -33,7 +33,8 @@ fn v2_thread_reads_without_rewriting() {
 use carnet_echo::community::{
     actions::{
         self, deliver_daily_rituals_post, enqueue_daily_rituals_post, inspect_daily_rituals_post,
-        DailyRitualsDeliveryOutcome as Outcome, DAILY_RITUALS_THREAD_BASENAME,
+        DailyRitualsDeliveryOutcome as Outcome, DAILY_RITUALS_POLICY_BASENAME,
+        DAILY_RITUALS_THREAD_BASENAME,
     },
     permissions::{PersonaBlock, PersonaPolicy, SharedInterest},
     queue::{self, ContactRight, SyntheticContact},
@@ -51,7 +52,7 @@ const ROOK: &str = "persona:synthetic-01";
 fn setup() -> (tempfile::TempDir, ScenarioPaths) {
     let dir = tempfile::tempdir().unwrap();
     let paths = ScenarioPaths {
-        policy: dir.path().join("policy.json"),
+        policy: dir.path().join(DAILY_RITUALS_POLICY_BASENAME),
         thread: dir.path().join(DAILY_RITUALS_THREAD_BASENAME),
         scenario: dir.path().join("community-scripted.json"),
     };
@@ -445,7 +446,7 @@ fn delivery_restart_child() {
         return;
     };
     let root = std::path::PathBuf::from(root);
-    let policy = root.join("policy.json");
+    let policy = root.join(DAILY_RITUALS_POLICY_BASENAME);
     let thread = root.join(DAILY_RITUALS_THREAD_BASENAME);
     assert!(matches!(
         deliver_daily_rituals_post(&policy, &thread, 0, UNIX_EPOCH).unwrap(),
@@ -549,4 +550,133 @@ fn corrupt_or_aliased_safety_sidecar_prevents_all_mutation() {
             fs::hard_link(&p.policy, &p.scenario).unwrap();
         }
     }
+}
+
+#[test]
+fn persisted_enum_tokens_are_strings_only() {
+    let (_dir, p) = setup();
+    thread::open(&p.thread).unwrap();
+    let id = enqueue(&p);
+    let policy = fs::read(&p.policy).unwrap();
+    let thread = fs::read(&p.thread).unwrap();
+    let valid = String::from_utf8(policy.clone()).unwrap();
+    let mut invalid_policy = Vec::new();
+    for (field, token) in [("purpose", "daily_rituals_post"), ("right", "Post")] {
+        let key = format!("\"{field}\":");
+        let prefix = format!("{key}\"{token}\"");
+        for bad in malformed_enum_tokens(token) {
+            invalid_policy.push(valid.replace(&prefix, &format!("{key}{bad}")));
+        }
+        invalid_policy.push(valid.replace(&prefix, &format!("{prefix},{prefix}")));
+    }
+    // Even a well-formed v5 purpose is illegal in a v4 document.
+    for purpose in ["daily_rituals_post", "generic"] {
+        invalid_policy.push(
+            valid
+                .replace("\"version\":5", "\"version\":4")
+                .replace("daily_rituals_post", purpose),
+        );
+    }
+    for bytes in invalid_policy {
+        assert_ne!(bytes, valid);
+        fs::write(&p.policy, &bytes).unwrap();
+        let errors = [
+            Policy::load(&p.policy).err().map(|e| e.kind()),
+            enqueue_daily_rituals_post(&p.policy, &p.thread, UNIX_EPOCH)
+                .err()
+                .map(|e| e.kind()),
+            deliver_daily_rituals_post(&p.policy, &p.thread, id, UNIX_EPOCH)
+                .err()
+                .map(|e| e.kind()),
+            actions::open(&p.policy, &p.thread, UNIX_EPOCH)
+                .err()
+                .map(|e| e.kind()),
+        ];
+        assert_eq!(errors, [Some(ErrorKind::InvalidData); 4], "{bytes}");
+        assert_eq!(fs::read(&p.policy).unwrap(), bytes.as_bytes());
+        assert_eq!(fs::read(&p.thread).unwrap(), thread);
+    }
+    fs::write(&p.policy, &policy).unwrap();
+    let mut bad = json(&p.thread);
+    bad["schema"] = 2.into();
+    bad["follow_up"] = serde_json::json!({"queue_id":0,"route":"direct_rook"});
+    let valid = bad.to_string();
+    let mut routes = malformed_enum_tokens("direct_rook");
+    routes.push(r#""direct_rook","route":"direct_rook""#.into());
+    for route in routes {
+        let bytes = valid.replace(r#""direct_rook""#, &route);
+        fs::write(&p.thread, &bytes).unwrap();
+        assert!(matches!(
+            thread::open(&p.thread),
+            Err(thread::ThreadError::InvalidStore)
+        ));
+        for error in [
+            enqueue_daily_rituals_post(&p.policy, &p.thread, UNIX_EPOCH).unwrap_err(),
+            deliver_daily_rituals_post(&p.policy, &p.thread, id, UNIX_EPOCH).unwrap_err(),
+            actions::open(&p.policy, &p.thread, UNIX_EPOCH).unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), ErrorKind::InvalidData, "{bytes}");
+        }
+        assert_eq!(fs::read(&p.policy).unwrap(), policy);
+        assert_eq!(fs::read(&p.thread).unwrap(), bytes.as_bytes());
+    }
+}
+
+fn malformed_enum_tokens(token: &str) -> Vec<String> {
+    vec![
+        format!(r#"{{"{token}":null}}"#),
+        format!(r#"{{"{token}":null,"{token}":null}}"#),
+        format!(r#"["{token}"]"#),
+        "null".into(),
+        "0".into(),
+        "true".into(),
+        r#""unknown""#.into(),
+    ]
+}
+
+#[test]
+fn denied_post_is_consumed_even_when_slot_is_occupied() {
+    let (_dir, p) = setup();
+    thread::open(&p.thread).unwrap();
+    let id = enqueue(&p);
+    let mut occupied = json(&p.thread);
+    occupied["schema"] = 2.into();
+    occupied["follow_up"] = serde_json::json!({"queue_id":42,"route":"direct_rook"});
+    let bytes = occupied.to_string();
+    fs::write(&p.thread, &bytes).unwrap();
+    let mut policy = Policy::load(&p.policy).unwrap();
+    policy.set_interest_enabled(SharedInterest::DailyRituals, false);
+    policy.save().unwrap();
+    assert!(matches!(deliver(&p, id), Outcome::Suppressed));
+    assert_eq!(inspect_daily_rituals_post(&p.policy).unwrap(), None);
+    assert_eq!(fs::read(&p.thread).unwrap(), bytes.as_bytes());
+}
+
+#[test]
+fn alternate_policy_cannot_reset_authoritative_thread() {
+    let (_dir, p) = setup();
+    thread::open(&p.thread).unwrap();
+    let alternate = p.policy.with_file_name("alternate.json");
+    fs::copy(&p.policy, &alternate).unwrap();
+    let id = enqueue(&p);
+    let policy = fs::read(&p.policy).unwrap();
+    let other = fs::read(&alternate).unwrap();
+    let thread = fs::read(&p.thread).unwrap();
+    for error in [
+        actions::reset(&alternate, &p.thread, PersonaBlock::None, UNIX_EPOCH).unwrap_err(),
+        actions::open(&alternate, &p.thread, UNIX_EPOCH).unwrap_err(),
+        actions::reply(&alternate, &p.thread, SuppliedReply::Agree, UNIX_EPOCH).unwrap_err(),
+        enqueue_daily_rituals_post(&alternate, &p.thread, UNIX_EPOCH).unwrap_err(),
+        deliver_daily_rituals_post(&alternate, &p.thread, id, UNIX_EPOCH).unwrap_err(),
+        inspect_daily_rituals_post(&alternate).unwrap_err(),
+        actions::open(&p.thread, &p.policy, UNIX_EPOCH).unwrap_err(),
+        actions::open(&alternate, &p.policy, UNIX_EPOCH).unwrap_err(),
+        enqueue_daily_rituals_post(&p.thread, &p.thread, UNIX_EPOCH).unwrap_err(),
+    ] {
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+    assert_eq!(fs::read(&p.policy).unwrap(), policy);
+    assert_eq!(fs::read(&alternate).unwrap(), other);
+    assert_eq!(fs::read(&p.thread).unwrap(), thread);
+    assert_eq!(inspect_daily_rituals_post(&p.policy).unwrap(), Some(id));
 }

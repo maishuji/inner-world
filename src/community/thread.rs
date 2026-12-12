@@ -5,7 +5,10 @@
 //! serialize per parent directory, so unrelated stores in the same directory
 //! can briefly contend; this keeps the lock inode stable across atomic replaces.
 
-use super::{permissions::deserialize_object, storage::DirectoryLock};
+use super::{
+    permissions::{deserialize_enum_string, deserialize_object},
+    storage::DirectoryLock,
+};
 use std::fs;
 use std::path::Path;
 
@@ -31,6 +34,7 @@ pub enum SuppliedReply {
 #[serde(deny_unknown_fields)]
 pub struct FollowUp {
     queue_id: u64,
+    #[serde(deserialize_with = "deserialize_enum_string")]
     route: FollowUpRoute,
 }
 

@@ -1,7 +1,7 @@
 //! Bounded synthetic contacts: taking a record does not display or deliver it.
 
 use super::{
-    permissions::{deserialize_object, Policy},
+    permissions::{deserialize_enum_string, deserialize_object, Policy},
     storage::{self, DirectoryLock},
     Contact, ContactBlocks,
 };
@@ -70,7 +70,9 @@ impl<'de> Deserialize<'de> for PendingContact {
         struct Record {
             id: u64,
             contact: SyntheticContact,
+            #[serde(deserialize_with = "deserialize_enum_string")]
             right: ContactRight,
+            #[serde(deserialize_with = "deserialize_enum_string")]
             purpose: Purpose,
         }
         let Record {
@@ -155,6 +157,7 @@ impl<'de> Deserialize<'de> for TakenSyntheticContact {
         struct Record {
             id: u64,
             contact: SyntheticContact,
+            #[serde(deserialize_with = "deserialize_enum_string")]
             right: ContactRight,
         }
         let record: Record = deserialize_object(deserializer)?;

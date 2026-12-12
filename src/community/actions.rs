@@ -6,7 +6,9 @@
 //! One nonblocking directory lock covers the fresh policy read through fixture
 //! mutation. Only cooperating processes participate: this is not a production
 //! provider, queue, arbitrary-filesystem CAS, or power-loss durability guarantee.
-//! Existing low-level thread helpers remain policy-free fixture APIs.
+//! The fixed demo thread uses only its authoritative sibling policy. Other guarded
+//! fixture names keep the existing custom-path behavior. Low-level thread helpers
+//! remain policy-free and are not part of the queued delivery contract.
 //!
 //! Denial (including absent policy or a stale reset block) is `PermissionDenied`;
 //! corrupt data is `InvalidData`, contention is `WouldBlock`, and unsafe targets
@@ -92,6 +94,7 @@ fn admitted<T>(
     at: SystemTime,
     operation: impl FnOnce(&Policy, &DirectoryLock) -> io::Result<T>,
 ) -> io::Result<T> {
+    check_guarded_roles(policy_path, thread_path)?;
     let guard = DirectoryLock::acquire(policy_path)?;
     guard.check_pair(policy_path, thread_path)?;
     let policy = Policy::load_locked(policy_path, &guard)?;
@@ -103,6 +106,8 @@ fn admitted<T>(
 
 /// The only thread basename accepted by queued daily-rituals actions.
 pub const DAILY_RITUALS_THREAD_BASENAME: &str = "community-demo-thread.json";
+/// The authoritative policy basename for the fixed queued daily-rituals thread.
+pub const DAILY_RITUALS_POLICY_BASENAME: &str = "community-demo-permissions.json";
 
 /// The result of attempting an exact-ID delivery to the fixed thread.
 #[derive(Debug)]
@@ -121,6 +126,25 @@ fn is_daily_rituals_target(path: &Path) -> bool {
     path.file_name() == Some(DAILY_RITUALS_THREAD_BASENAME.as_ref())
 }
 
+fn check_delivery_policy(path: &Path) -> io::Result<()> {
+    if path.file_name() != Some(DAILY_RITUALS_POLICY_BASENAME.as_ref()) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(())
+}
+
+fn check_guarded_roles(policy: &Path, thread: &Path) -> io::Result<()> {
+    if is_daily_rituals_target(policy)
+        || thread.file_name() == Some(DAILY_RITUALS_POLICY_BASENAME.as_ref())
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    if is_daily_rituals_target(thread) {
+        check_delivery_policy(policy)?;
+    }
+    Ok(())
+}
+
 fn delivery_inputs(
     policy_path: &Path,
     thread_path: &Path,
@@ -129,6 +153,7 @@ fn delivery_inputs(
     if !is_daily_rituals_target(thread_path) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    check_delivery_policy(policy_path)?;
     guard.check_pair(policy_path, thread_path)?;
     let policy = Policy::load_locked(policy_path, guard)?;
     let bytes = fs::read(thread_path)?;
@@ -148,14 +173,16 @@ fn delivery_inputs(
     Ok((policy, bytes, thread, safe))
 }
 
-/// Inspect the pending fixed post ID without creating or changing any state.
+/// Inspect the pending fixed post ID in the authoritative policy without changing state.
 pub fn inspect_daily_rituals_post(policy_path: &Path) -> io::Result<Option<u64>> {
+    check_delivery_policy(policy_path)?;
     let guard = DirectoryLock::acquire(policy_path)?;
     let policy = Policy::load_locked(policy_path, &guard)?;
     Ok(queue::daily_rituals_id(&policy))
 }
 
 /// Queue one fixed Rook post for an existing, empty daily-rituals slot.
+/// Requires the fixed thread and authoritative policy basenames.
 /// Does not open a thread or deliver a post. `AlreadyExists` means the slot
 /// is filled or there is already a marked item pending.
 pub fn enqueue_daily_rituals_post(
@@ -186,7 +213,7 @@ pub fn enqueue_daily_rituals_post(
 /// Attempt only the specified marked post under the shared directory lock.
 /// Policy save errors never append; a save error after replacement may already
 /// have consumed the ID. This is not a two-file power-loss transaction.
-/// An occupied slot returns `AlreadyExists` without consuming a matching item.
+/// An occupied slot returns `AlreadyExists` without consuming a matching eligible item.
 pub fn deliver_daily_rituals_post(
     policy_path: &Path,
     thread_path: &Path,
@@ -223,10 +250,10 @@ fn deliver_with(
     else {
         return Ok(NotPending);
     };
-    if thread.follow_up().is_some() {
+    let eligible = safe && policy.allows_daily_rituals_thread(at, &ContactBlocks::default());
+    if eligible && thread.follow_up().is_some() {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
-    let eligible = safe && policy.allows_daily_rituals_thread(at, &ContactBlocks::default());
     let bytes = eligible
         .then(|| thread.prepare_follow_up(id))
         .transpose()
@@ -261,9 +288,9 @@ pub fn reply(
     })
 }
 
-/// Replace the validated fixture, retaining policy and requiring the displayed block.
+/// Replace the validated fixture, retaining policy settings and requiring the displayed block.
 /// If present, the fixed sibling `community-scripted.json` is validated and cancelled
-/// under the same lock first. Danger help is preserved. This is not a two-file
+/// under the same lock first. Danger help is preserved. This is not a multi-file
 /// transaction: scenario and queued-post cancellations can persist even if the
 /// later policy save or thread replacement fails.
 pub fn reset(
@@ -277,6 +304,7 @@ pub fn reset(
         thread_path,
         expected_block,
         at,
+        Policy::save_locked,
         |path, guard| thread::reset_locked(path, guard).map_err(thread_error),
     )
 }
@@ -288,6 +316,7 @@ fn reset_with_replacement(
     thread_path: &Path,
     expected_block: PersonaBlock,
     at: SystemTime,
+    save: impl FnOnce(&mut Policy, &DirectoryLock) -> io::Result<()>,
     replace: impl FnOnce(&Path, &DirectoryLock) -> io::Result<Thread>,
 ) -> io::Result<Thread> {
     admitted(policy_path, thread_path, at, |policy, guard| {
@@ -314,7 +343,7 @@ fn reset_with_replacement(
         scripted::cancel_for_reset(policy_path, thread_path, guard)?;
         if let Some(policy) = &mut pending {
             queue::cancel_daily_rituals(policy);
-            policy.save_locked(guard)?;
+            save(policy, guard)?;
         }
         replace(thread_path, guard)
     })
@@ -487,8 +516,10 @@ mod tests {
 
     #[test]
     fn held_lock_and_failed_reset_preserve_thread_without_rearming_cancelled_post() {
-        let (_dir, policy, path) = setup();
+        let (_dir, previous_policy, path) = setup();
         let path = path.with_file_name(DAILY_RITUALS_THREAD_BASENAME);
+        let policy = previous_policy.with_file_name(DAILY_RITUALS_POLICY_BASENAME);
+        fs::rename(previous_policy, &policy).unwrap();
         open(&policy, &path, UNIX_EPOCH).unwrap();
         let id = enqueue_daily_rituals_post(&policy, &path, UNIX_EPOCH).unwrap();
         let old = fs::read(&path).unwrap();
@@ -510,6 +541,7 @@ mod tests {
             &path,
             PersonaBlock::None,
             UNIX_EPOCH,
+            Policy::save_locked,
             |_, guard| {
                 assert_eq!(
                     queue::daily_rituals_id(&Policy::load_locked(&policy, guard)?),
@@ -529,9 +561,15 @@ mod tests {
 
     #[test]
     fn delivery_write_failures_preserve_order_and_never_replay_consumed_ids() {
-        for phase in ["before save", "after save", "thread replacement"] {
-            let (_dir, policy, path) = setup();
+        for phase in [
+            "before save",
+            "directory sync after rename",
+            "thread replacement",
+        ] {
+            let (_dir, previous_policy, path) = setup();
             let path = path.with_file_name(DAILY_RITUALS_THREAD_BASENAME);
+            let policy = previous_policy.with_file_name(DAILY_RITUALS_POLICY_BASENAME);
+            fs::rename(previous_policy, &policy).unwrap();
             open(&policy, &path, UNIX_EPOCH).unwrap();
             let id = enqueue_daily_rituals_post(&policy, &path, UNIX_EPOCH).unwrap();
             let old = fs::read(&path).unwrap();
@@ -551,11 +589,18 @@ mod tests {
                     if phase == "before save" {
                         return Err(injected());
                     }
-                    policy.save_locked(guard)?;
-                    if phase == "after save" {
-                        return Err(injected());
+                    if phase == "directory sync after rename" {
+                        return policy.save_with_test_directory_sync(guard, |_| {
+                            let persisted: serde_json::Value = serde_json::from_slice(&fs::read(
+                                path.with_file_name(DAILY_RITUALS_POLICY_BASENAME),
+                            )?)
+                            .unwrap();
+                            assert_eq!(persisted["pending"], serde_json::json!([]));
+                            assert_eq!(fs::read(&path)?, old);
+                            Err(injected())
+                        });
                     }
-                    Ok(())
+                    policy.save_locked(guard)
                 },
                 |path, snapshot, replacement, guard| {
                     assert_eq!(phase, "thread replacement");
@@ -589,7 +634,7 @@ mod tests {
                     DailyRitualsDeliveryOutcome::Delivered(_)
                 ));
             } else {
-                let error = if phase == "after save" {
+                let error = if phase == "directory sync after rename" {
                     result.unwrap_err()
                 } else {
                     let DailyRitualsDeliveryOutcome::ConsumedNotDelivered(error) = result.unwrap()
@@ -607,6 +652,70 @@ mod tests {
                 assert_eq!(fs::read(&path).unwrap(), old);
             }
         }
+    }
+
+    #[test]
+    fn reset_policy_sync_failure_keeps_scenario_cancelled_and_old_thread() {
+        let (_dir, previous_policy, path) = setup();
+        let policy = previous_policy.with_file_name(DAILY_RITUALS_POLICY_BASENAME);
+        let path = path.with_file_name(DAILY_RITUALS_THREAD_BASENAME);
+        fs::rename(previous_policy, &policy).unwrap();
+        open(&policy, &path, UNIX_EPOCH).unwrap();
+        reply(&policy, &path, SuppliedReply::Agree, UNIX_EPOCH).unwrap();
+        let old = fs::read(&path).unwrap();
+        let id = enqueue_daily_rituals_post(&policy, &path, UNIX_EPOCH).unwrap();
+        let paths = ScenarioPaths {
+            policy: policy.clone(),
+            thread: path.clone(),
+            scenario: path.with_file_name("community-scripted.json"),
+        };
+        let view = scripted::inspect(&paths, UNIX_EPOCH).unwrap();
+        scripted::apply(
+            &paths,
+            &view.revision,
+            scripted::ScenarioCommand::Start(scripted::ScriptedReply::ConstructiveCritique),
+            UNIX_EPOCH,
+        )
+        .unwrap();
+        let error = reset_with_replacement(
+            &policy,
+            &path,
+            PersonaBlock::None,
+            UNIX_EPOCH,
+            |policy, guard| {
+                let (view, _) = scripted::disclosure_snapshot(&paths, guard)?;
+                assert_eq!(view.status, ScenarioStatus::Stopped);
+                assert_eq!(
+                    queue::daily_rituals_id(&Policy::load_locked(&paths.policy, guard)?),
+                    Some(id)
+                );
+                policy.save_with_test_directory_sync(guard, |_| {
+                    assert_eq!(
+                        queue::daily_rituals_id(&Policy::load_locked(&paths.policy, guard)?),
+                        None
+                    );
+                    assert_eq!(fs::read(&path)?, old);
+                    Err(io::Error::other(
+                        "injected reset policy directory sync failure",
+                    ))
+                })
+            },
+            |_, _| panic!("must not replace thread after save error"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "injected reset policy directory sync failure"
+        );
+        assert_eq!(
+            scripted::inspect(&paths, UNIX_EPOCH).unwrap().status,
+            ScenarioStatus::Stopped
+        );
+        assert_eq!(fs::read(&path).unwrap(), old);
+        assert!(matches!(
+            deliver_daily_rituals_post(&policy, &path, id, UNIX_EPOCH).unwrap(),
+            DailyRitualsDeliveryOutcome::NotPending
+        ));
     }
 
     #[test]
@@ -666,6 +775,7 @@ mod tests {
             &thread_path,
             PersonaBlock::None,
             UNIX_EPOCH,
+            Policy::save_locked,
             |path, guard| {
                 guard.check(path)?;
                 assert_eq!(fs::read(path)?, old_thread);
