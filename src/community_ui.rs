@@ -218,6 +218,47 @@ fn change_interest(
 
 type ScriptedReload = Rc<dyn Fn()>;
 type DeferredScriptedReload = Rc<RefCell<Option<ScriptedReload>>>;
+type DeferredFollowUpRefresh = Rc<RefCell<Option<std::rc::Weak<dyn Fn()>>>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FollowUpAvailability {
+    prepare: bool,
+    receive: bool,
+}
+
+fn follow_up_availability(
+    thread_loaded: bool,
+    permitted: bool,
+    can_post: bool,
+    blocked: bool,
+    slot_filled: bool,
+    pending_id: Option<u64>,
+    scenario_status: Option<ScenarioStatus>,
+) -> FollowUpAvailability {
+    let safe_scenario = scenario_status.is_some_and(|status| {
+        !matches!(status, ScenarioStatus::Stopped | ScenarioStatus::DangerHelp)
+    });
+    let available = thread_loaded && permitted && safe_scenario && !blocked && !slot_filled;
+    FollowUpAvailability {
+        prepare: available && can_post && pending_id.is_none(),
+        receive: available && pending_id.is_some(),
+    }
+}
+
+fn refresh_follow_up_controls(refresh: &DeferredFollowUpRefresh) {
+    let callback = refresh.borrow().as_ref().and_then(std::rc::Weak::upgrade);
+    if let Some(callback) = callback {
+        callback();
+    }
+}
+
+fn inspect_existing_thread_file(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(metadata.file_type().is_file()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
 
 fn reload_scripted_projection(reload: &DeferredScriptedReload) {
     let callback = reload.borrow().as_ref().cloned();
@@ -821,7 +862,9 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
             .set_text("Impossible de consulter l’état de l’introduction ; vérifiez la politique.");
         introduction_consult_button.set_sensitive(false);
     }
+    let follow_up_refresh: DeferredFollowUpRefresh = Rc::new(RefCell::new(None));
     let refresh = Rc::new({
+        let scripted_view = scripted_view.clone();
         let introduction_status_widget = introduction_status_widget.clone();
         let introduction_consult_button = introduction_consult_button.clone();
         let block_intent = block_intent.clone();
@@ -930,13 +973,26 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                         .or_else(|| policy.get(PERSONA_ID).cloned());
                     *displayed_controls.borrow_mut() = controls_view;
                     let permitted = ritual_enabled && allowed(&policy);
+                    let scenario_status = scripted_view.borrow().as_ref().map(|view| view.status);
                     let blocked = current
                         .as_ref()
                         .is_some_and(|p| actively_blocked(p.block, SystemTime::now()));
                     *settings.borrow_mut() = current.clone();
                     if permitted {
-                        match actions::open(&policy_path, &path, SystemTime::now()) {
-                            Ok(thread) => *state.borrow_mut() = Some(thread),
+                        match inspect_existing_thread_file(&path) {
+                            Ok(true) => {
+                                match actions::open(&policy_path, &path, SystemTime::now()) {
+                                    Ok(thread) => *state.borrow_mut() = Some(thread),
+                                    Err(error) => {
+                                        *state.borrow_mut() = None;
+                                        status.set_text(&error_text(error));
+                                    }
+                                }
+                            }
+                            Ok(false) => {
+                                *state.borrow_mut() = None;
+                                status.set_text("Le fichier du fil existant est indisponible ou n’est pas un fichier ordinaire.");
+                            }
                             Err(error) => {
                                 *state.borrow_mut() = None;
                                 status.set_text(&error_text(error));
@@ -965,16 +1021,17 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                         .as_ref()
                         .is_some_and(|thread| thread.follow_up().is_some());
                     let can_post = current.as_ref().is_some_and(|settings| settings.may_post);
-                    prepare_follow_up.set_sensitive(
-                        permitted
-                            && !blocked
-                            && can_post
-                            && !slot_filled
-                            && pending_follow_up_id.is_none(),
+                    let availability = follow_up_availability(
+                        state.borrow().is_some(),
+                        permitted,
+                        can_post,
+                        blocked,
+                        slot_filled,
+                        pending_follow_up_id,
+                        scenario_status,
                     );
-                    receive_follow_up.set_sensitive(
-                        permitted && !blocked && !slot_filled && pending_follow_up_id.is_some(),
-                    );
+                    prepare_follow_up.set_sensitive(availability.prepare);
+                    receive_follow_up.set_sensitive(availability.receive);
                     if slot_filled {
                         if let Some(post) = state.borrow().as_ref().and_then(Thread::follow_up) {
                             follow_up.set_text(&format!(
@@ -1051,6 +1108,8 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
             }
         }
     });
+    let refresh_callback: Rc<dyn Fn()> = refresh.clone();
+    *follow_up_refresh.borrow_mut() = Some(Rc::downgrade(&refresh_callback));
     refresh();
 
     {
@@ -1064,7 +1123,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                 Err(error) => {
                     refresh();
                     status.set_text(&format!(
-                        "Suivi non préparé : {error}. Vérifiez l’état rechargé avant une nouvelle action explicite."
+                        "Préparation non confirmée ({error}). L’état a été rechargé ; le suivi a peut-être été ajouté. Vérifiez l’identifiant en attente avant toute nouvelle action explicite."
                     ));
                 }
             }
@@ -1503,24 +1562,28 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         });
     }
     let reload_scripted = Rc::new({
+        let follow_up_refresh = follow_up_refresh.clone();
         let paths = scripted_paths.clone();
         let current = scripted_view.clone();
         let status_label = scripted_status_label.clone();
         let content = scripted_content.clone();
         let guidance = scripted_guidance.clone();
         let restart = restart_scenario.clone();
-        move || match scripted::inspect(&paths, SystemTime::now()) {
-            Ok(view) => {
-                render_scripted_view(&view, &status_label, &content, &guidance, &restart);
-                *current.borrow_mut() = Some(view);
+        move || {
+            match scripted::inspect(&paths, SystemTime::now()) {
+                Ok(view) => {
+                    render_scripted_view(&view, &status_label, &content, &guidance, &restart);
+                    *current.borrow_mut() = Some(view);
+                }
+                Err(error) => {
+                    *current.borrow_mut() = None;
+                    status_label.set_text(&scripted_error(error));
+                    content.set_text("");
+                    guidance.set_text("");
+                    restart.set_sensitive(false);
+                }
             }
-            Err(error) => {
-                *current.borrow_mut() = None;
-                status_label.set_text(&scripted_error(error));
-                content.set_text("");
-                guidance.set_text("");
-                restart.set_sensitive(false);
-            }
+            refresh_follow_up_controls(&follow_up_refresh);
         }
     });
     let scripted_reload_callback: ScriptedReload = reload_scripted.clone();
@@ -1594,6 +1657,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let content = scripted_content.clone();
         let guidance = scripted_guidance.clone();
         let restart = restart_scenario.clone();
+        let follow_up_refresh = follow_up_refresh.clone();
         stop_scenario.connect_clicked(move |_| {
             let result =
                 apply_scripted_monotonic(&paths, current.borrow().as_ref(), ScenarioCommand::Stop);
@@ -1601,6 +1665,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                 Ok(view) => {
                     render_scripted_view(&view, &status_label, &content, &guidance, &restart);
                     *current.borrow_mut() = Some(view);
+                    refresh_follow_up_controls(&follow_up_refresh);
                 }
                 Err(error) => {
                     reload();
@@ -1617,6 +1682,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let guidance = scripted_guidance.clone();
         let content = scripted_content.clone();
         let restart = restart_scenario.clone();
+        let follow_up_refresh = follow_up_refresh.clone();
         danger_scenario.connect_clicked(move |_| {
             let result = apply_scripted_monotonic(
                 &paths,
@@ -1627,6 +1693,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                 Ok(view) => {
                     render_scripted_view(&view, &status_label, &content, &guidance, &restart);
                     *current.borrow_mut() = Some(view);
+                    refresh_follow_up_controls(&follow_up_refresh);
                 }
                 Err(error) => {
                     reload();
@@ -1644,6 +1711,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let content = scripted_content.clone();
         let guidance = scripted_guidance.clone();
         let restart = restart_scenario.clone();
+        let follow_up_refresh = follow_up_refresh.clone();
         restart_scenario.connect_clicked(move |_| {
             let Some(view) = current.borrow().as_ref().cloned() else { reload(); return; };
             if matches!(view.status, ScenarioStatus::Idle | ScenarioStatus::Pending) {
@@ -1663,10 +1731,15 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
             let content = content.clone();
             let guidance = guidance.clone();
             let restart = restart.clone();
+            let follow_up_refresh = follow_up_refresh.clone();
             dialog.connect_response(move |dialog, response| {
                 if response == gtk::ResponseType::Accept {
                     match scripted::restart_trial(&paths, &view.revision, SystemTime::now()) {
-                        Ok(view) => { render_scripted_view(&view, &status_label, &content, &guidance, &restart); *current.borrow_mut() = Some(view); }
+                        Ok(view) => {
+                            render_scripted_view(&view, &status_label, &content, &guidance, &restart);
+                            *current.borrow_mut() = Some(view);
+                            refresh_follow_up_controls(&follow_up_refresh);
+                        }
                         Err(error) => { reload(); status_label.set_text(&scripted_error(error)); }
                     }
                 }
@@ -1683,6 +1756,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let content = scripted_content.clone();
         let guidance = scripted_guidance.clone();
         let restart = restart_scenario.clone();
+        let follow_up_refresh = follow_up_refresh.clone();
         let window = window.clone();
         move |_| {
             let result =
@@ -1691,6 +1765,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                 Ok(view) => {
                     render_scripted_view(&view, &status_label, &content, &guidance, &restart);
                     *current.borrow_mut() = Some(view);
+                    refresh_follow_up_controls(&follow_up_refresh);
                     window.close();
                 }
                 Err(error) => {
@@ -1708,6 +1783,96 @@ mod tests {
     use super::*;
     use carnet_echo::community::{queue, thread};
     use std::fs;
+
+    #[test]
+    fn refreshing_an_absent_thread_is_read_only() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join(STORE_NAME);
+        assert!(!inspect_existing_thread_file(&path).expect("inspect absent thread"));
+        assert!(!path.exists());
+        assert!(!inspect_existing_thread_file(directory.path()).expect("inspect directory"));
+    }
+
+    #[test]
+    fn follow_up_offers_require_a_loaded_thread_and_safe_inspected_scenario() {
+        let pending = Some(41);
+        assert_eq!(
+            follow_up_availability(
+                false,
+                true,
+                true,
+                false,
+                false,
+                pending,
+                Some(ScenarioStatus::Idle),
+            ),
+            FollowUpAvailability {
+                prepare: false,
+                receive: false,
+            }
+        );
+        for status in [ScenarioStatus::Stopped, ScenarioStatus::DangerHelp] {
+            assert_eq!(
+                follow_up_availability(true, true, true, false, false, pending, Some(status)),
+                FollowUpAvailability {
+                    prepare: false,
+                    receive: false,
+                }
+            );
+        }
+        assert_eq!(
+            follow_up_availability(true, true, true, false, false, pending, None),
+            FollowUpAvailability {
+                prepare: false,
+                receive: false,
+            }
+        );
+        assert_eq!(
+            follow_up_availability(
+                true,
+                true,
+                true,
+                false,
+                false,
+                None,
+                Some(ScenarioStatus::Idle),
+            ),
+            FollowUpAvailability {
+                prepare: true,
+                receive: false,
+            }
+        );
+        assert_eq!(
+            follow_up_availability(
+                true,
+                true,
+                true,
+                false,
+                false,
+                pending,
+                Some(ScenarioStatus::Pending),
+            ),
+            FollowUpAvailability {
+                prepare: false,
+                receive: true,
+            }
+        );
+        assert_eq!(
+            follow_up_availability(
+                true,
+                true,
+                true,
+                false,
+                true,
+                pending,
+                Some(ScenarioStatus::Idle),
+            ),
+            FollowUpAvailability {
+                prepare: false,
+                receive: false,
+            }
+        );
+    }
 
     #[test]
     #[ignore = "requires a desktop display"]
