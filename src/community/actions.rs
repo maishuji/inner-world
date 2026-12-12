@@ -276,6 +276,19 @@ pub fn open(policy_path: &Path, thread_path: &Path, at: SystemTime) -> io::Resul
     })
 }
 
+/// Read an existing daily-rituals thread after fresh approval and posting checks.
+/// Unlike [`open`], this never initializes a missing thread; an admitted missing
+/// thread returns `NotFound`. No policy, thread, or scenario state is written.
+pub fn inspect_existing_thread(
+    policy_path: &Path,
+    thread_path: &Path,
+    at: SystemTime,
+) -> io::Result<Thread> {
+    admitted(policy_path, thread_path, at, |_, _| {
+        thread::decode(&fs::read(thread_path)?).map_err(thread_error)
+    })
+}
+
 /// Record one supplied reply after fresh daily-rituals approval and posting checks.
 pub fn reply(
     policy_path: &Path,
@@ -513,6 +526,66 @@ mod tests {
         fs,
         time::{Duration, UNIX_EPOCH},
     };
+
+    #[test]
+    fn inspect_existing_thread_never_initializes_or_rewrites_state() {
+        let (_dir, previous_policy, path) = setup();
+        let policy = previous_policy.with_file_name(DAILY_RITUALS_POLICY_BASENAME);
+        let path = path.with_file_name(DAILY_RITUALS_THREAD_BASENAME);
+        let scenario = path.with_file_name("community-scripted.json");
+        // Both policies are valid; only the authoritative one can inspect this thread.
+        fs::copy(&previous_policy, &policy).unwrap();
+        let policy_bytes = fs::read(&policy).unwrap();
+        assert_eq!(
+            kind(inspect_existing_thread(&policy, &path, UNIX_EPOCH)),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            kind(inspect_existing_thread(&previous_policy, &path, UNIX_EPOCH)),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(!path.exists());
+        assert!(!scenario.exists());
+        assert_eq!(fs::read(&policy).unwrap(), policy_bytes);
+
+        open(&policy, &path, UNIX_EPOCH).unwrap();
+        let expected = reply(&policy, &path, SuppliedReply::Agree, UNIX_EPOCH).unwrap();
+        let mut noncanonical = fs::read(&path).unwrap();
+        noncanonical.extend_from_slice(b"\n\n");
+        fs::write(&path, &noncanonical).unwrap();
+        assert_eq!(
+            inspect_existing_thread(&policy, &path, UNIX_EPOCH).unwrap(),
+            expected
+        );
+        assert_eq!(fs::read(&path).unwrap(), noncanonical);
+        assert_eq!(fs::read(&policy).unwrap(), policy_bytes);
+
+        let guard = DirectoryLock::acquire(&policy).unwrap();
+        assert_eq!(
+            kind(inspect_existing_thread(&policy, &path, UNIX_EPOCH)),
+            io::ErrorKind::WouldBlock
+        );
+        drop(guard);
+        fs::write(&path, b"corrupt thread").unwrap();
+        assert_eq!(
+            kind(inspect_existing_thread(&policy, &path, UNIX_EPOCH)),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"corrupt thread");
+        assert_eq!(fs::read(&policy).unwrap(), policy_bytes);
+
+        fs::write(&path, &noncanonical).unwrap();
+        configure(&policy, true, PersonaBlock::Indefinitely);
+        let blocked_policy = fs::read(&policy).unwrap();
+        assert_eq!(
+            kind(inspect_existing_thread(&policy, &path, UNIX_EPOCH)),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read(&path).unwrap(), noncanonical);
+        assert_eq!(fs::read(&policy).unwrap(), blocked_policy);
+        assert_eq!(fs::read(&previous_policy).unwrap(), policy_bytes);
+        assert!(!scenario.exists());
+    }
 
     #[test]
     fn held_lock_and_failed_reset_preserve_thread_without_rearming_cancelled_post() {
