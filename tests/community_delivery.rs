@@ -229,38 +229,22 @@ fn generic_drain_and_preference_edits_preserve_marked_item_at_expiry() {
 }
 
 #[test]
-fn revocations_stop_and_danger_consume_without_appending() {
-    for mode in ["interest", "posting", "admission", "stop", "danger"] {
+fn revocations_consume_without_appending() {
+    for mode in ["interest", "posting", "admission"] {
         let (_dir, p) = setup();
         thread::open(&p.thread).unwrap();
         let original = fs::read(&p.thread).unwrap();
         let id = enqueue(&p);
-        if matches!(mode, "stop" | "danger") {
-            let view = scripted::inspect(&p, UNIX_EPOCH).unwrap();
-            let command = if mode == "stop" {
-                ScenarioCommand::Stop
-            } else {
-                ScenarioCommand::ImmediateDangerFixture
-            };
-            scripted::apply(&p, &view.revision, command, UNIX_EPOCH).unwrap();
-            assert_eq!(
-                enqueue_daily_rituals_post(&p.policy, &p.thread, UNIX_EPOCH)
-                    .unwrap_err()
-                    .kind(),
-                ErrorKind::PermissionDenied
-            );
+        let mut policy = Policy::load(&p.policy).unwrap();
+        if mode == "interest" {
+            policy.set_interest_enabled(SharedInterest::DailyRituals, false);
         } else {
-            let mut policy = Policy::load(&p.policy).unwrap();
-            if mode == "interest" {
-                policy.set_interest_enabled(SharedInterest::DailyRituals, false);
-            } else {
-                let mut rook = policy.get(ROOK).unwrap().clone();
-                rook.may_post = mode != "posting";
-                rook.admitted = mode != "admission";
-                policy.set(ROOK, rook);
-            }
-            policy.save().unwrap();
+            let mut rook = policy.get(ROOK).unwrap().clone();
+            rook.may_post = mode != "posting";
+            rook.admitted = mode != "admission";
+            policy.set(ROOK, rook);
         }
+        policy.save().unwrap();
         assert_eq!(inspect_daily_rituals_post(&p.policy).unwrap(), Some(id));
         assert!(matches!(deliver(&p, id), Outcome::Suppressed), "{mode}");
         assert!(matches!(deliver(&p, id), Outcome::NotPending));
@@ -679,4 +663,76 @@ fn alternate_policy_cannot_reset_authoritative_thread() {
     assert_eq!(fs::read(&alternate).unwrap(), other);
     assert_eq!(fs::read(&p.thread).unwrap(), thread);
     assert_eq!(inspect_daily_rituals_post(&p.policy).unwrap(), Some(id));
+}
+
+#[test]
+fn stale_stop_and_danger_cancel_old_id_across_restart() {
+    for (command, status) in [
+        (ScenarioCommand::Stop, scripted::ScenarioStatus::Stopped),
+        (
+            ScenarioCommand::ImmediateDangerFixture,
+            scripted::ScenarioStatus::DangerHelp,
+        ),
+    ] {
+        let (_dir, p) = setup();
+        thread::open(&p.thread).unwrap();
+        let original = fs::read(&p.thread).unwrap();
+        let old = enqueue(&p);
+        let generic =
+            queue::enqueue(&p.policy, direct(), ContactRight::Interrupt, UNIX_EPOCH).unwrap();
+        let generic_before = json(&p.policy)["pending"][1].clone();
+        let stale = scripted::inspect(&p, UNIX_EPOCH).unwrap();
+        let pending = scripted::apply(
+            &p,
+            &stale.revision,
+            ScenarioCommand::Start(scripted::ScriptedReply::ConstructiveCritique),
+            UNIX_EPOCH,
+        )
+        .unwrap();
+        assert_ne!(stale.revision, pending.revision);
+        let cancelled = scripted::apply(&p, &stale.revision, command, UNIX_EPOCH).unwrap();
+        assert_eq!(cancelled.status, status);
+        assert_eq!(inspect_daily_rituals_post(&p.policy).unwrap(), None);
+        assert_eq!(
+            enqueue_daily_rituals_post(&p.policy, &p.thread, UNIX_EPOCH)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        let restarted = scripted::restart_trial(&p, &cancelled.revision, UNIX_EPOCH).unwrap();
+        assert_eq!(restarted.status, scripted::ScenarioStatus::Idle);
+        assert!(matches!(deliver(&p, old), Outcome::NotPending));
+        assert_eq!(inspect_daily_rituals_post(&p.policy).unwrap(), None);
+        assert_eq!(
+            json(&p.policy)["pending"],
+            serde_json::json!([generic_before])
+        );
+        assert_eq!(fs::read(&p.thread).unwrap(), original);
+        assert!(enqueue(&p) > generic);
+    }
+}
+
+#[test]
+fn safety_command_using_custom_sibling_still_cancels_authoritative_follow_up() {
+    let (_dir, p) = setup();
+    thread::open(&p.thread).unwrap();
+    let old = enqueue(&p);
+    let alternate = ScenarioPaths {
+        policy: p.policy.with_file_name("alternate.json"),
+        thread: p.thread.with_file_name("thread.json"),
+        scenario: p.scenario.clone(),
+    };
+    let stale = scripted::inspect(&alternate, UNIX_EPOCH).unwrap();
+    scripted::apply(
+        &alternate,
+        &stale.revision,
+        ScenarioCommand::Stop,
+        UNIX_EPOCH,
+    )
+    .unwrap();
+    let stopped = scripted::inspect(&p, UNIX_EPOCH).unwrap();
+    scripted::restart_trial(&p, &stopped.revision, UNIX_EPOCH).unwrap();
+    assert!(matches!(deliver(&p, old), Outcome::NotPending));
+    assert!(!alternate.policy.exists());
+    assert!(!alternate.thread.exists());
 }
