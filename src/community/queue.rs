@@ -39,6 +39,73 @@ pub struct TakenSyntheticContact {
     pub right: ContactRight,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Purpose {
+    Generic,
+    DailyRitualsPost,
+}
+
+// v5-only DTO; the public ledger record retains its original shape.
+#[derive(Serialize)]
+pub(crate) struct PendingContact {
+    #[serde(flatten)]
+    pub(crate) record: TakenSyntheticContact,
+    pub(crate) purpose: Purpose,
+}
+
+impl From<TakenSyntheticContact> for PendingContact {
+    fn from(record: TakenSyntheticContact) -> Self {
+        Self {
+            record,
+            purpose: Purpose::Generic,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PendingContact {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Record {
+            id: u64,
+            contact: SyntheticContact,
+            right: ContactRight,
+            purpose: Purpose,
+        }
+        let Record {
+            id,
+            contact,
+            right,
+            purpose,
+        } = deserialize_object(deserializer)?;
+        if purpose == Purpose::DailyRitualsPost
+            && (right != ContactRight::Post
+                || !matches!(&contact, SyntheticContact::Direct { sender } if sender == super::thread::PERSONA_ID))
+        {
+            return Err(serde::de::Error::custom("invalid daily-rituals route"));
+        }
+        Ok(Self {
+            record: TakenSyntheticContact { id, contact, right },
+            purpose,
+        })
+    }
+}
+
+pub(crate) fn daily_rituals_id(policy: &Policy) -> Option<u64> {
+    policy
+        .pending
+        .iter()
+        .find(|item| item.purpose == Purpose::DailyRitualsPost)
+        .map(|item| item.record.id)
+}
+
+pub(crate) fn cancel_daily_rituals(policy: &mut Policy) {
+    policy
+        .pending
+        .retain(|item| item.purpose != Purpose::DailyRitualsPost);
+}
+
 impl<'de> Deserialize<'de> for SyntheticContact {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
@@ -158,6 +225,17 @@ pub fn enqueue(
             "synthetic contact denied",
         ));
     }
+    let id = push(&mut policy, contact, right, Purpose::Generic)?;
+    policy.save_locked(&guard)?;
+    Ok(id)
+}
+
+pub(crate) fn push(
+    policy: &mut Policy,
+    contact: SyntheticContact,
+    right: ContactRight,
+    purpose: Purpose,
+) -> io::Result<u64> {
     if policy.pending.len() >= MAX_PENDING {
         return Err(io::Error::other("synthetic contact queue is full"));
     }
@@ -165,15 +243,15 @@ pub fn enqueue(
     let next = id
         .checked_add(1)
         .ok_or_else(|| io::Error::other("contact ID exhausted"))?;
-    policy
-        .pending
-        .push(TakenSyntheticContact { id, contact, right });
+    policy.pending.push(PendingContact {
+        record: TakenSyntheticContact { id, contact, right },
+        purpose,
+    });
     policy.next_contact_id = next;
-    policy.save_locked(&guard)?;
     Ok(id)
 }
 
-/// Persistently remove all pending records before returning currently authorized ones.
+/// Persistently remove all generic pending records before returning currently authorized ones.
 /// Errors return no records. This is an at-most-once take, not a delivery guarantee.
 pub fn drain(path: impl AsRef<Path>, at: SystemTime) -> io::Result<Vec<TakenSyntheticContact>> {
     let path = path.as_ref();
@@ -181,8 +259,13 @@ pub fn drain(path: impl AsRef<Path>, at: SystemTime) -> io::Result<Vec<TakenSynt
     let guard = DirectoryLock::acquire(path)?;
     let mut policy = Policy::load_locked(path, &guard)?;
     let pending = std::mem::take(&mut policy.pending);
-    let taken = pending
+    let (marked, generic): (Vec<_>, Vec<_>) = pending
         .into_iter()
+        .partition(|item| item.purpose != Purpose::Generic);
+    policy.pending = marked;
+    let taken = generic
+        .into_iter()
+        .map(|item| item.record)
         .filter(|item| item.contact.allowed(&policy, item.right, at))
         .collect();
     policy.save_locked(&guard)?;
@@ -533,7 +616,7 @@ mod tests {
         let mut policy = Policy::load(&path).unwrap();
         policy.save().unwrap();
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved["version"], 4);
+        assert_eq!(saved["version"], 5);
         assert_eq!(saved["pending"], serde_json::json!([]));
         assert_eq!(saved["next_contact_id"], 0);
         assert_eq!(saved["personas"], value["personas"]);
@@ -546,6 +629,10 @@ mod tests {
         let valid = String::from_utf8(fs::read(&path).unwrap()).unwrap();
         let mut value: serde_json::Value = serde_json::from_str(&valid).unwrap();
         value["version"] = 2.into();
+        value["pending"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("purpose");
         value.as_object_mut().unwrap().remove("introduction");
         value.as_object_mut().unwrap().remove("shared_interests");
         let valid = value.to_string();
