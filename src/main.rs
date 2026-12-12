@@ -1,3 +1,4 @@
+mod community_local_ui;
 mod community_ui;
 mod library_ui;
 
@@ -9,11 +10,18 @@ use std::{ffi::OsString, path::PathBuf};
 enum Startup {
     Library(Option<PathBuf>),
     CommunityDemo(PathBuf),
+    CommunityLocal,
 }
 
 fn parse_args(args: &[OsString]) -> Result<Startup, String> {
     if args.is_empty() {
         return Ok(Startup::Library(None));
+    }
+    if args[0] == "--community-local" {
+        if args.len() != 1 {
+            return Err("Usage: carnet-echo --community-local".into());
+        }
+        return Ok(Startup::CommunityLocal);
     }
     if args[0] == "--community-demo" {
         if args.len() != 2 {
@@ -63,6 +71,7 @@ fn main() -> glib::ExitCode {
             );
         }
         Startup::CommunityDemo(directory) => community_ui::build(app, directory),
+        Startup::CommunityLocal => community_local_ui::build(app),
     });
     app.run_with_args(&["carnet-echo"])
 }
@@ -87,6 +96,21 @@ mod cli_tests {
             parse_args(&args).expect("valid arguments"),
             Startup::Library(Some(dir.path().to_owned()))
         );
+    }
+
+    #[test]
+    fn community_local_requires_no_arguments() {
+        let flag = OsString::from("--community-local");
+        assert_eq!(
+            parse_args(std::slice::from_ref(&flag)),
+            Ok(Startup::CommunityLocal)
+        );
+        assert!(parse_args(&[flag.clone(), OsString::from("unexpected")])
+            .expect_err("extra argument")
+            .contains("Usage: carnet-echo --community-local"));
+        assert!(parse_args(&[flag, OsString::from("--community-demo")])
+            .expect_err("conflicting option")
+            .contains("Usage:"));
     }
 
     #[test]

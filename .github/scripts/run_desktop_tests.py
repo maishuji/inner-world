@@ -5,7 +5,7 @@ From the repository root (build the normal debug binary first):
     python3 .github/scripts/run_desktop_tests.py
     python3 .github/scripts/run_desktop_tests.py tests/community_disclosure.py --timeout 120
 
-Defaults to all six allowlisted scripts. Requires Linux, a working inherited
+Defaults to all seven allowlisted scripts. Requires Linux, a working inherited
 X11/display authorization, dbus-run-session, the AT-SPI launcher, and Python GI.
 No display server is started; windows still appear on the inherited display.
 Exit codes: child failure unchanged (signals use 128+signal), 124 timeout,
@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER = "/usr/libexec/at-spi-bus-launcher"
 TESTS = tuple("tests/" + name + ".py" for name in (
     "community_disclosure", "community_demo", "community_failures",
-    "community_introductions", "community_scripted", "desktop_launch",
+    "community_introductions", "community_local", "community_scripted", "desktop_launch",
 ))
 
 
@@ -233,7 +233,7 @@ def run_private(paths, timeout):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("paths", nargs="*", help="allowlisted test paths; default: all six")
+    parser.add_argument("paths", nargs="*", help="allowlisted test paths; default: all seven")
     parser.add_argument("--timeout", type=timeout_value, default=120,
                         help="per-script deadline, 1–600 seconds (default: 120)")
     parser.add_argument("--private-worker", action="store_true", help=argparse.SUPPRESS)

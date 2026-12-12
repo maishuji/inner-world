@@ -6,7 +6,17 @@ Inner World is being built as one Linux desktop application around three complem
 
 ## Getting Started
 
-The current Rust/GTK prototype has two entry paths—not yet the complete three-space application. On Linux, with Rust 1.89+ and the GTK 4 development dependencies installed:
+The Rust/GTK prototype now includes a **Community-first local conversation POC**, alongside the Library and the older scripted validation screen—not yet the complete three-space application. On Linux, with Rust 1.89+ and the GTK 4 development dependencies installed:
+
+**Try a real local conversation with Rook:**
+
+With Ollama running locally, `qwen2.5:14b` already installed, and `/usr/bin/curl` available:
+
+```sh
+cargo run --locked -- --community-local
+```
+
+Write freely and choose **Envoyer**. You can cancel generation or quit; to discard an active conversation, cancel first, wait for cleanup, then choose **Nouvelle conversation**. Conversations are kept only in session memory and discarded on close; there is no Library access or remote fallback. See the [local POC guide](docs/guides/community-local-poc.md) for limits, data handling and feedback prompts.
 
 **Explore the Library with a folder of Markdown notes:**
 
@@ -23,7 +33,7 @@ Search a phrase, add a theme manually, then restart and find the note again. Sou
 3. Admit the simulated persona, then explicitly choose **Autoriser les rituels du quotidien**. Admission and interest approval are separate decisions.
 4. Read the fixed opening, choose a supplied reply, and reopen the same directory to test continuity.
 
-The Community demo uses authored content, not a live AI provider. There is no free-form conversation input or automatic transmission of notes. See the [Community demo guide](docs/guides/community-demo.md) for controls and storage limits, and the [owner walkthrough](docs/guides/community-validation.md#owner-walkthrough-still-required) for evaluation.
+This separate Community demo uses authored content, not a live AI provider. Its replies remain supplied choices; use `--community-local` for free-form conversation. Neither Community path automatically transmits Library notes. See the [Community demo guide](docs/guides/community-demo.md) for controls and storage limits, and the [owner walkthrough](docs/guides/community-validation.md#owner-walkthrough-still-required) for evaluation.
 
 ## Overview
 
@@ -42,16 +52,17 @@ These are parts of one experience, not three mandatory steps. Community must not
 | Space or capability | Current state |
 | --- | --- |
 | **Library / Carnet Echo** | Working Markdown browsing, text/theme search, reviewed theme assignments, chronology and session statistics. Optional remote theme suggestions require explicit excerpt confirmation. |
-| **Community** | Opt-in synthetic GTK prototype: one fixed shared interest and thread, supplied replies and one explicitly received local follow-up, contact settings, timed/indefinite blocks, one explicit introduction, authored safety scenarios, and a local recording-stub consent rehearsal. |
+| **Community local POC** | Free-form conversation with one explicitly artificial persona through local Ollama (`qwen2.5:14b`); memory-only session, cancel and discard, no automatic archive or remote fallback. |
+| **Community scripted demo** | Opt-in synthetic GTK prototype: one fixed shared interest and thread, supplied replies and one explicitly received local follow-up, contact settings, timed/indefinite blocks, one explicit introduction, authored safety scenarios, and a local recording-stub consent rehearsal. |
 | **Workshop** | Requirements and architecture direction documented; the in-app workspace is not implemented. |
 | **Desktop invitations and discovery graph** | Planned. No automatic login startup, notification delivery or historical graph is delivered. |
 
-Community is not yet a live generative multi-person environment. Its generic contact ledger is not a general message-delivery system: only one specially marked, fixed direct-Rook follow-up can be received into the existing thread. Accepting Kit does not create a Kit conversation, and scripted safety trials are not arbitrary-text moderation or danger detection. The milestone remains open pending remaining end-to-end requirements and owner acceptance.
+The local POC is a single-persona experiment, not yet a generative multi-person environment, and is separate from the scripted contact-policy screen. The demo's generic contact ledger is not a general message-delivery system: only one specially marked, fixed direct-Rook follow-up can be received into the existing thread. Accepting Kit does not create a Kit conversation, and scripted safety trials are not arbitrary-text moderation or danger detection. The milestone remains open pending remaining end-to-end requirements and owner acceptance.
 
 ### Boundaries that shape the product
 
 - **Control before initiative.** Persona admission, shared interests, posting, interruption, introductions, retention and disclosure need distinct owner choices. An interruption setting alone does not activate notifications.
-- **Local use without automatic sharing.** Browsing notes or opening a thread is not permission to send its text elsewhere. The Community recording stub makes no network calls; the existing Library suggestion action is a separate, explicitly confirmed remote feature.
+- **Local use without automatic sharing.** Browsing notes or opening a thread is not permission to send its text elsewhere. The local POC sends only its fixed persona instruction and explicitly submitted session context to Ollama on loopback; the scripted demo's recording stub makes no network calls. The Library suggestion action is a separate, explicitly confirmed remote feature.
 - **Clearly artificial speakers.** The application must not disguise personas as people, manufacture first-hand experience, or claim to have intervened in the real world.
 - **No obligation to produce or return.** Leaving, declining and stopping must be ordinary actions—not reasons for reminders or pursuit. The experience should be judged by whether the owner wants to revisit it, not by time spent in the app.
 
@@ -70,10 +81,11 @@ The binary is `target/debug/carnet-echo`. The GTK application ID remains `org.ca
 ## Usage
 
 - **Read and retrieve:** open a note folder, switch between formatted **Lecture** and **Source Markdown**, search by text or reviewed themes, and inspect chronology and statistics. See [Library usage](docs/guides/library-usage.md).
-- **Explore the Community trial:** use a disposable directory, choose the fixed interest explicitly, adjust the simulated persona's settings, reply, decline an introduction, and return after restart. See [Community demo usage](docs/guides/community-demo.md).
+- **Talk locally:** use `--community-local` for free-form conversation with Rook, then discard the session. See the [local Community POC](docs/guides/community-local-poc.md).
+- **Explore the scripted Community trial:** use a disposable directory, choose the fixed interest explicitly, adjust the simulated persona's settings, reply, decline an introduction, and return after restart. See [Community demo usage](docs/guides/community-demo.md).
 - **Evaluate rather than assume:** run the [Community owner walkthrough](docs/guides/community-validation.md). Automated fixture success cannot establish that the space feels useful or worth revisiting.
 
-Workshop, generative personas, notifications and the discovery graph are design goals, not hidden options in the current build. Free-form or real conversation trials need retention, deletion and provider decisions beyond this synthetic prototype.
+Workshop, multi-person generative Community, notifications and the discovery graph remain design goals. Optional subscription-backed ChatGPT/Luna and Claude Code/Haiku connectors are future targets, not implemented or verified integrations; no paid API or remote fallback is assumed. The local POC deliberately comes first so the owner can test the direction before more implementation.
 
 ## Development / Testing
 
@@ -90,7 +102,7 @@ For normal-binary desktop validation, build first and run:
 python3 .github/scripts/run_desktop_tests.py
 ```
 
-The desktop runner needs a display, Python GI/AT-SPI and D-Bus tools. It runs the six allowlisted scripts with a private accessibility bus and memory-only preferences; it is **not a network or filesystem sandbox**. The current local checkpoint passes 36 desktop cases and 33 runner unit tests. See [validation evidence and individual GTK commands](docs/guides/community-validation.md); ignored GTK tests must run in separate processes.
+The desktop runner needs a display, Python GI/AT-SPI and D-Bus tools. It runs the seven allowlisted scripts with a private accessibility bus and memory-only preferences; it is **not a network or filesystem sandbox**. The local checkpoint passes 37 desktop cases across seven scripts and 33 runner unit tests. The local-entry desktop case does not submit a non-empty message; this is not network-isolation evidence. See [validation evidence and individual GTK commands](docs/guides/community-validation.md); ignored GTK tests must run in separate processes.
 
 [Hosted CI](.github/workflows/ci.yml) checks core Rust 1.89/1.90 and desktop Rust 1.90, including individually isolated GTK tests. It does not execute the normal-binary AT-SPI suite. CI and local automation do not replace the owner walkthrough, Debian login validation, or a separately approved real-provider trial.
 

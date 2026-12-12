@@ -2,6 +2,7 @@
 
 ## User guides
 
+- [Try the local Community POC](guides/community-local-poc.md) — free-form local conversation, session discard, limits and independent owner feedback.
 - [Use the Library](guides/library-usage.md) — browse and search local Markdown, manage accepted themes, and understand optional Codex suggestions.
 - [Try the Community demo](guides/community-demo.md) — launch the disposable synthetic screen and understand its explicit controls and limits.
 - [Retrieval walkthrough](guides/retrieval-walkthrough.md) — compare plain text against approved themes after restart.
