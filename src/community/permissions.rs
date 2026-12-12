@@ -185,6 +185,23 @@ impl Policy {
     }
 
     pub(crate) fn save_locked(&mut self, guard: &DirectoryLock) -> io::Result<()> {
+        self.save_with_directory_sync(guard, |parent| fs::File::open(parent)?.sync_all())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn save_with_test_directory_sync(
+        &mut self,
+        guard: &DirectoryLock,
+        sync: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.save_with_directory_sync(guard, sync)
+    }
+
+    fn save_with_directory_sync(
+        &mut self,
+        guard: &DirectoryLock,
+        sync: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
         guard.check(&self.path)?;
         let bytes = encode(
             &self.personas,
@@ -210,7 +227,7 @@ impl Policy {
         io::Write::write_all(&mut temporary, &bytes)?;
         temporary.as_file().sync_all()?;
         temporary.persist(&self.path).map_err(|error| error.error)?;
-        fs::File::open(parent)?.sync_all()?;
+        sync(parent)?;
         self.snapshot = Some(bytes);
         Ok(())
     }
@@ -445,6 +462,17 @@ enum BlockRecord {
 struct DeadlineRecord {
     until_seconds: u64,
     until_nanos: u32,
+}
+
+// Serde's enum decoder can accept externally tagged maps for unit variants.
+// Force the JSON token to be a string before handing it to the enum decoder.
+pub(crate) fn deserialize_enum_string<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    use serde::de::IntoDeserializer;
+    T::deserialize(String::deserialize(deserializer)?.into_deserializer())
 }
 
 // Delegate the original map directly to Serde so duplicate keys remain visible.

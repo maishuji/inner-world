@@ -489,6 +489,7 @@ mod tests {
         let token = intent(&path);
         decide(&path, &token, IntroductionDecision::Accept, UNIX_EPOCH).unwrap();
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        value["pending"][0]["purpose"] = "generic".into();
         assert_eq!(saved["pending"], value["pending"]);
         assert_eq!(saved["next_contact_id"], value["next_contact_id"]);
         value["personas"][KIT_ID]["admitted"] = true.into();
@@ -818,6 +819,11 @@ mod tests {
             if version == 1 {
                 value.as_object_mut().unwrap().remove("next_contact_id");
                 value.as_object_mut().unwrap().remove("pending");
+            } else {
+                value["pending"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("purpose");
             }
             let bytes = serde_json::to_vec_pretty(&value).unwrap();
             fs::write(&path, &bytes).unwrap();
@@ -830,8 +836,9 @@ mod tests {
             decide(&path, &token, IntroductionDecision::Accept, UNIX_EPOCH).unwrap();
             let saved: serde_json::Value =
                 serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            assert_eq!(saved["version"], 4);
+            assert_eq!(saved["version"], 5);
             if version == 2 {
+                value["pending"][0]["purpose"] = "generic".into();
                 assert_eq!(saved["pending"], value["pending"]);
                 assert_eq!(saved["next_contact_id"], value["next_contact_id"]);
             }
