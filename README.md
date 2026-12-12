@@ -42,11 +42,11 @@ These are parts of one experience, not three mandatory steps. Community must not
 | Space or capability | Current state |
 | --- | --- |
 | **Library / Carnet Echo** | Working Markdown browsing, text/theme search, reviewed theme assignments, chronology and session statistics. Optional remote theme suggestions require explicit excerpt confirmation. |
-| **Community** | Opt-in synthetic GTK prototype: one fixed shared interest and thread, supplied replies, contact settings, timed/indefinite blocks, one explicit introduction, authored safety scenarios, and a local recording-stub consent rehearsal. |
+| **Community** | Opt-in synthetic GTK prototype: one fixed shared interest and thread, supplied replies and one explicitly received local follow-up, contact settings, timed/indefinite blocks, one explicit introduction, authored safety scenarios, and a local recording-stub consent rehearsal. |
 | **Workshop** | Requirements and architecture direction documented; the in-app workspace is not implemented. |
 | **Desktop invitations and discovery graph** | Planned. No automatic login startup, notification delivery or historical graph is delivered. |
 
-Community is not yet a live generative multi-person environment. Its local contact ledger does not deliver queued messages into threads, accepting Kit does not create a Kit conversation, and scripted safety trials are not arbitrary-text moderation or danger detection. The milestone remains open pending remaining end-to-end requirements and owner acceptance.
+Community is not yet a live generative multi-person environment. Its generic contact ledger is not a general message-delivery system: only one specially marked, fixed direct-Rook follow-up can be received into the existing thread. Accepting Kit does not create a Kit conversation, and scripted safety trials are not arbitrary-text moderation or danger detection. The milestone remains open pending remaining end-to-end requirements and owner acceptance.
 
 ### Boundaries that shape the product
 
@@ -90,7 +90,7 @@ For normal-binary desktop validation, build first and run:
 python3 .github/scripts/run_desktop_tests.py
 ```
 
-The desktop runner needs a display, Python GI/AT-SPI and D-Bus tools. It runs the six allowlisted scripts with a private accessibility bus and memory-only preferences; it is **not a network or filesystem sandbox**. The current local checkpoint passes 28 desktop cases and 33 runner unit tests. See [validation evidence and individual GTK commands](docs/guides/community-validation.md); ignored GTK tests must run in separate processes.
+The desktop runner needs a display, Python GI/AT-SPI and D-Bus tools. It runs the six allowlisted scripts with a private accessibility bus and memory-only preferences; it is **not a network or filesystem sandbox**. The current local checkpoint passes 36 desktop cases and 33 runner unit tests. See [validation evidence and individual GTK commands](docs/guides/community-validation.md); ignored GTK tests must run in separate processes.
 
 [Hosted CI](.github/workflows/ci.yml) checks core Rust 1.89/1.90 and desktop Rust 1.90, including individually isolated GTK tests. It does not execute the normal-binary AT-SPI suite. CI and local automation do not replace the owner walkthrough, Debian login validation, or a separately approved real-provider trial.
 

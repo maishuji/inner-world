@@ -106,7 +106,7 @@ class CommunityScripted(unittest.TestCase):
                 self.assertEqual(policy.read_bytes(), original_policy)
                 self.assertTrue(ui.click("Autoriser les rituels du quotidien"))
                 ui.wait(lambda: ui.find_label("Ouverture :"))
-                self.assertEqual(json.loads(policy.read_text())["version"], 4)
+                self.assertEqual(json.loads(policy.read_text())["version"], 5)
                 self.assertTrue(ui.click("Je ne suis pas d’accord"))
                 ui.wait(lambda: ui.find_label("Réponse choisie :"))
                 self.assertEqual(json.loads(store.read_text())["reply"], "disagree")
@@ -293,6 +293,332 @@ class CommunityScripted(unittest.TestCase):
                 ui.wait(lambda: "date UTC hors plage représentable" in ui.text(dialog))
                 self.assertIsNone(ui.process.poll(), "rendering an extreme valid date must not crash")
                 self.assertEqual(json.loads(policy.read_text(encoding="utf-8")), saved)
+
+    def test_queued_follow_up_requires_explicit_receive_and_is_delivered_once(self):
+        prepare = "Préparer un suivi local"
+        receive = "Recevoir le suivi local"
+        follow_up = "I notice those daily rituals most when I come back after being away."
+        with self._trial() as (_, demo, policy, store, scenario, env):
+            with self._running(demo, env) as ui:
+                self.assertTrue(ui.click("Je ne suis pas d’accord"))
+                ui.wait(lambda: ui.find_label("Réponse choisie :"))
+                reply_before = json.loads(store.read_text(encoding="utf-8"))
+                self.assertEqual(reply_before["reply"], "disagree")
+                self.assertFalse(scenario.exists())
+                prepare_button = ui.find("push button", prepare)
+                self.assertIsNotNone(prepare_button)
+                self.assertTrue(ui.click(prepare))
+                ui.wait(lambda: len(json.loads(policy.read_text(encoding="utf-8"))["pending"]) == 1)
+                queued = json.loads(policy.read_text(encoding="utf-8"))
+                pending_id = queued["pending"][0]["id"]
+                self.assertEqual(queued["version"], 5)
+                self.assertEqual(queued["pending"][0]["purpose"], "daily_rituals_post")
+                self.assertNotIn(follow_up, ui.text(ui.find("frame", WINDOW_TITLE)))
+                self.assertEqual(json.loads(store.read_text(encoding="utf-8")), reply_before)
+                self.assertIsNone(ui.find("label", follow_up))
+                self.assertFalse(scenario.exists(), "queuing a post must not start a scripted trial")
+
+            with self._running(demo, env) as ui:
+                self.assertIsNone(ui.find("label", follow_up), "restart must not auto-deliver")
+                self.assertEqual(json.loads(policy.read_text(encoding="utf-8"))["pending"][0]["id"], pending_id)
+                self.assertTrue(ui.click(receive))
+                ui.wait(lambda: ui.find_label(follow_up))
+                delivered = store.read_bytes()
+                thread = json.loads(delivered)
+                self.assertEqual(thread["schema"], 2)
+                self.assertEqual(thread["reply"], "disagree")
+                self.assertEqual(thread["reply_turn_id"], "turn:owner-reply-01")
+                self.assertEqual(thread["follow_up"], {
+                    "queue_id": pending_id, "route": "direct_rook"
+                })
+                self.assertEqual(json.loads(policy.read_text(encoding="utf-8"))["pending"], [])
+                self.assertIn("Rook", ui.text(ui.find("frame", WINDOW_TITLE)))
+                self.assertIn("persona:synthetic-01", ui.text(ui.find("frame", WINDOW_TITLE)))
+                receive_button = ui.find("push button", receive)
+                self.assertIsNotNone(receive_button)
+                self.assertFalse(receive_button.get_state_set().contains(Atspi.StateType.SENSITIVE))
+                self.assertEqual(store.read_bytes(), delivered)
+
+            with self._running(demo, env) as ui:
+                self.assertTrue(ui.find_label(follow_up))
+                self.assertEqual(store.read_bytes(), delivered)
+                self.assertFalse(ui.click(receive), "a delivered follow-up cannot be received twice")
+                self.assertEqual(store.read_bytes(), delivered)
+
+    def test_receive_after_thread_disappears_fails_closed_without_recreating_it(self):
+        prepare = "Préparer un suivi local"
+        receive = "Recevoir le suivi local"
+        with self._trial() as (_, demo, policy, store, _, env):
+            with self._running(demo, env) as ui:
+                self.assertTrue(ui.click("Je ne suis pas d’accord"))
+                ui.wait(lambda: ui.find_label("Réponse choisie :"))
+                self.assertTrue(ui.click(prepare))
+                ui.wait(lambda: len(json.loads(policy.read_text(encoding="utf-8"))["pending"]) == 1)
+                saved_policy = policy.read_bytes()
+                self.assertTrue(store.is_file())
+                store.unlink()
+                self.assertFalse(store.exists())
+
+                self.assertTrue(ui.click(receive))
+                ui.wait(lambda: ui.find_label("État de réception incertain"))
+                self.assertFalse(store.exists(), "a denied receive must not recreate the missing thread")
+                self.assertEqual(policy.read_bytes(), saved_policy, "failed receive must preserve queue bytes")
+                for label in (prepare, receive):
+                    button = ui.find("push button", label)
+                    self.assertIsNotNone(button, label)
+                    self.assertFalse(button.get_state_set().contains(Atspi.StateType.SENSITIVE), label)
+
+    def test_follow_up_projection_refresh_keeps_pending_scripted_reply_actionable(self):
+        prepare = "Préparer un suivi local"
+        receive = "Recevoir le suivi local"
+        follow_up = "I notice those daily rituals most when I come back after being away."
+        with self._trial() as (_, demo, policy, store, scenario, env):
+            with self._running(demo, env) as ui:
+                self.assertTrue(ui.click("Je ne suis pas d’accord"))
+                ui.wait(lambda: ui.find_label("Réponse choisie :"))
+                original_reply = json.loads(store.read_bytes())
+
+            with self._running(demo, env) as ui:
+                self.assertTrue(ui.click(START))
+                ui.wait(lambda: ui.find_label(PENDING))
+                pending_scenario = json.loads(scenario.read_bytes())
+                self.assertEqual(pending_scenario["state"], "pending")
+                self.assertTrue(ui.click(prepare))
+                ui.wait(lambda: len(json.loads(policy.read_text(encoding="utf-8"))["pending"]) == 1)
+                queued_id = json.loads(policy.read_text(encoding="utf-8"))["pending"][0]["id"]
+                self.assertTrue(ui.click(receive))
+                ui.wait(lambda: ui.find_label(follow_up))
+                after_receive = store.read_bytes()
+                delivered_thread = json.loads(after_receive)
+                self.assertEqual(delivered_thread["reply"], original_reply["reply"])
+                self.assertEqual(delivered_thread["reply_turn_id"], original_reply["reply_turn_id"])
+                self.assertEqual(delivered_thread["follow_up"]["queue_id"], queued_id)
+
+                self.assertTrue(ui.click(SHOW), "the pending scripted reply must remain actionable after follow-up refresh")
+                ui.wait(lambda: ui.find("label", CONSTRUCTIVE))
+                self.assertEqual(json.loads(scenario.read_bytes())["state"], "displayed")
+                self.assertNotIn("État du scénario incertain", ui.text(ui.find("frame", WINDOW_TITLE)))
+                self.assertEqual(store.read_bytes(), after_receive)
+                thread_after_show = json.loads(store.read_bytes())
+                self.assertEqual(thread_after_show["reply"], original_reply["reply"])
+                self.assertEqual(thread_after_show["reply_turn_id"], original_reply["reply_turn_id"])
+                self.assertEqual(thread_after_show["follow_up"], delivered_thread["follow_up"])
+
+    def test_receiving_marked_follow_up_preserves_generic_pending_record(self):
+        prepare = "Préparer un suivi local"
+        receive = "Recevoir le suivi local"
+        with self._trial(policy_version=5) as (_, demo, policy, store, _, env):
+            value = json.loads(policy.read_text(encoding="utf-8"))
+            generic = {
+                "id": 0,
+                "contact": {"Direct": {"sender": "persona:synthetic-generic"}},
+                "right": "Post",
+                "purpose": "generic",
+            }
+            value["pending"] = [generic]
+            value["next_contact_id"] = 1
+            policy.write_text(json.dumps(value), encoding="utf-8")
+
+            with self._running(demo, env) as ui:
+                self.assertTrue(ui.click("Je ne suis pas d’accord"))
+                ui.wait(lambda: ui.find_label("Réponse choisie :"))
+                self.assertTrue(ui.click(prepare))
+                ui.wait(lambda: len(json.loads(policy.read_text(encoding="utf-8"))["pending"]) == 2)
+                before_receive = json.loads(policy.read_text(encoding="utf-8"))["pending"]
+                self.assertEqual(before_receive[0], generic)
+                marked = next(item for item in before_receive if item["purpose"] == "daily_rituals_post")
+                self.assertEqual(marked["id"], 1)
+
+                self.assertTrue(ui.click(receive))
+                ui.wait(lambda: ui.find_label(
+                    "I notice those daily rituals most when I come back after being away."
+                ))
+                after_receive = json.loads(policy.read_text(encoding="utf-8"))["pending"]
+                self.assertEqual(after_receive, [generic], "receiving the marked post must preserve generic queue entries")
+                self.assertEqual(json.loads(store.read_text(encoding="utf-8"))["follow_up"]["queue_id"], 1)
+
+    def test_stale_receive_after_interest_revocation_hides_thread_and_preserves_generic_queue(self):
+        prepare = "Préparer un suivi local"
+        receive = "Recevoir le suivi local"
+        follow_up = "I notice those daily rituals most when I come back after being away."
+        with self._trial(policy_version=5) as (_, demo, policy, store, scenario, env):
+            value = json.loads(policy.read_bytes())
+            generic = {
+                "id": 0,
+                "contact": {"Direct": {"sender": "persona:synthetic-generic"}},
+                "right": "Post",
+                "purpose": "generic",
+            }
+            value["pending"] = [generic]
+            value["next_contact_id"] = 1
+            policy.write_text(json.dumps(value), encoding="utf-8")
+
+            with self._running(demo, env) as ui:
+                self.assertTrue(ui.click("Je ne suis pas d’accord"))
+                ui.wait(lambda: ui.find_label("Réponse choisie :"))
+                self.assertTrue(ui.click(prepare))
+                ui.wait(lambda: len(json.loads(policy.read_text(encoding="utf-8"))["pending"]) == 2)
+                original_thread = store.read_bytes()
+                self.assertFalse(scenario.exists())
+
+                fresh_policy = json.loads(policy.read_bytes())
+                self.assertTrue(fresh_policy["shared_interests"]["daily_rituals"])
+                fresh_policy["shared_interests"] = dict(fresh_policy["shared_interests"])
+                fresh_policy["shared_interests"]["daily_rituals"] = False
+                policy.write_text(json.dumps(fresh_policy), encoding="utf-8")
+
+                self.assertTrue(ui.click(receive), "the stale displayed Receive action should reach fresh core authorization")
+                ui.wait(lambda: ui.find_label("Le suivi local n’a pas été reçu selon l’état actuel des accès."))
+                saved_policy = json.loads(policy.read_bytes())
+                self.assertFalse(saved_policy["shared_interests"]["daily_rituals"])
+                self.assertEqual(saved_policy["pending"], [generic])
+                self.assertEqual(store.read_bytes(), original_thread)
+                self.assertEqual(json.loads(store.read_bytes())["reply"], "disagree")
+                self.assertFalse(scenario.exists(), "suppressed delivery must not create scripted state")
+
+                for content in ("Ouverture :", "Réponse choisie :", "Suivi reçu —"):
+                    self.assertIsNone(ui.find_label(content), content)
+                for label in (
+                    "Je suis d’accord",
+                    "Je ne suis pas d’accord",
+                    "Peux-tu préciser ?",
+                    "Supprimer le fil de démonstration et recommencer",
+                    prepare,
+                    receive,
+                ):
+                    button = ui.find("push button", label)
+                    self.assertIsNotNone(button, label)
+                    self.assertFalse(button.get_state_set().contains(Atspi.StateType.SENSITIVE), label)
+
+    def test_block_purges_marked_follow_up_and_reset_cancels_fresh_pending_id(self):
+        prepare = "Préparer un suivi local"
+        receive = "Recevoir le suivi local"
+        follow_up = "I notice those daily rituals most when I come back after being away."
+        with self._trial(policy_version=5) as (_, demo, policy, store, _, env):
+            with self._running(demo, env) as ui:
+                self.assertTrue(ui.click("Je ne suis pas d’accord"))
+                ui.wait(lambda: ui.find_label("Réponse choisie :"))
+                self.assertTrue(ui.click(prepare))
+                ui.wait(lambda: len(json.loads(policy.read_text(encoding="utf-8"))["pending"]) == 1)
+                old_id = json.loads(policy.read_text(encoding="utf-8"))["pending"][0]["id"]
+                self.assertTrue(ui.click("Réglages de la persona"))
+                dialog = ui.wait(lambda: ui.find("dialog", "Réglages de la persona simulée"))
+                self.assertTrue(ui.click("Bloquer indéfiniment", within=dialog))
+                ui.wait(lambda: ui.find_label("Persona bloquée."))
+                self.assertEqual(json.loads(policy.read_text(encoding="utf-8"))["pending"], [])
+                self.assertEqual(json.loads(store.read_text(encoding="utf-8"))["reply"], "disagree")
+
+            with self._running(demo, env) as ui:
+                self.assertTrue(ui.find_label("Persona bloquée."))
+                self.assertIsNone(ui.find_label(follow_up))
+                self.assertEqual(json.loads(policy.read_text(encoding="utf-8"))["pending"], [])
+                self.assertTrue(ui.click("Réglages de la persona"))
+                dialog = ui.wait(lambda: ui.find("dialog", "Réglages de la persona simulée"))
+                self.assertTrue(ui.click("Débloquer la persona", within=dialog))
+                ui.wait(lambda: ui.find_label("Ouverture :"))
+                self.assertTrue(ui.click(prepare))
+                ui.wait(lambda: len(json.loads(policy.read_text(encoding="utf-8"))["pending"]) == 1)
+                new_id = json.loads(policy.read_text(encoding="utf-8"))["pending"][0]["id"]
+                self.assertGreater(new_id, old_id)
+                self.assertNotEqual(new_id, old_id)
+                self.assertTrue(ui.click(receive))
+                ui.wait(lambda: ui.find_label(follow_up))
+                self.assertEqual(json.loads(store.read_text(encoding="utf-8"))["follow_up"]["queue_id"], new_id)
+                self.assertEqual(json.loads(policy.read_text(encoding="utf-8"))["pending"], [])
+
+                self.assertTrue(ui.click("Supprimer le fil de démonstration et recommencer"))
+                dialog = ui.wait(lambda: ui.find("dialog", "Confirmer la suppression"))
+                before_cancel = store.read_bytes()
+                self.assertTrue(ui.click("Annuler", within=dialog))
+                ui.wait(lambda: ui.find("dialog", "Confirmer la suppression") is None)
+                self.assertEqual(store.read_bytes(), before_cancel)
+                self.assertEqual(json.loads(store.read_text(encoding="utf-8"))["reply"], "disagree")
+                self.assertTrue(ui.click("Supprimer le fil de démonstration et recommencer"))
+                dialog = ui.wait(lambda: ui.find("dialog", "Confirmer la suppression"))
+                self.assertTrue(ui.click("Supprimer", within=dialog))
+                ui.wait(lambda: ui.find("dialog", "Confirmer la suppression") is None)
+                ui.wait(lambda: ui.find_label("Aucune réponse choisie."))
+                self.assertTrue(ui.click(prepare))
+                ui.wait(lambda: len(json.loads(policy.read_text(encoding="utf-8"))["pending"]) == 1)
+                reset_id = json.loads(policy.read_text(encoding="utf-8"))["pending"][0]["id"]
+                self.assertGreater(reset_id, new_id)
+                self.assertTrue(ui.click("Supprimer le fil de démonstration et recommencer"))
+                dialog = ui.wait(lambda: ui.find("dialog", "Confirmer la suppression"))
+                before_confirm = store.read_bytes()
+                self.assertEqual(json.loads(policy.read_text(encoding="utf-8"))["pending"][0]["id"], reset_id)
+                self.assertTrue(ui.click("Supprimer", within=dialog))
+                ui.wait(lambda: ui.find("dialog", "Confirmer la suppression") is None)
+                ui.wait(lambda: ui.find_label("Aucune réponse choisie."))
+                self.assertIsNone(json.loads(store.read_text(encoding="utf-8"))["reply"])
+                self.assertEqual(json.loads(policy.read_text(encoding="utf-8"))["pending"], [])
+                self.assertNotIn(follow_up, ui.text(ui.find("frame", WINDOW_TITLE)))
+                self.assertEqual(store.read_bytes(), before_confirm, "canceling a queued-only follow-up must not rewrite the empty thread")
+
+            with self._running(demo, env) as ui:
+                self.assertIsNone(ui.find_label(follow_up), "reset must not replay the canceled queue ID")
+                self.assertEqual(json.loads(policy.read_text(encoding="utf-8"))["pending"], [])
+
+    def test_stopped_and_danger_scenarios_disable_follow_up_without_queueing(self):
+        prepare = "Préparer un suivi local"
+        receive = "Recevoir le suivi local"
+        for action, expected_state in ((STOP, "stopped"), (DANGER, "danger_help")):
+            with self.subTest(action=action):
+                with self._trial() as (_, demo, policy, _, scenario, env):
+                    with self._running(demo, env) as ui:
+                        self.assertTrue(ui.click(START))
+                        ui.wait(lambda: ui.find_label(PENDING))
+                        self.assertTrue(ui.click(action))
+                        ui.wait(lambda: json.loads(scenario.read_text(encoding="utf-8"))["state"] == expected_state)
+                        for label in (prepare, receive):
+                            button = ui.find("push button", label)
+                            self.assertIsNotNone(button, label)
+                            self.assertFalse(
+                                button.get_state_set().contains(Atspi.StateType.SENSITIVE),
+                                f"{label} must be disabled when scenario state is {expected_state}",
+                            )
+                        self.assertEqual(json.loads(policy.read_text(encoding="utf-8"))["pending"], [])
+                        self.assertNotIn("Suivi reçu —", ui.text(ui.find("frame", WINDOW_TITLE)))
+
+    def test_stop_and_danger_purge_queued_follow_up_before_new_trial(self):
+        prepare = "Préparer un suivi local"
+        receive = "Recevoir le suivi local"
+        follow_up = "I notice those daily rituals most when I come back after being away."
+        for action, expected_state in ((STOP, "stopped"), (DANGER, "danger_help")):
+            with self.subTest(action=action):
+                with self._trial(policy_version=5) as (_, demo, policy, store, scenario, env):
+                    with self._running(demo, env) as ui:
+                        self.assertTrue(ui.click(prepare))
+                        ui.wait(lambda: len(json.loads(policy.read_text(encoding="utf-8"))["pending"]) == 1)
+                        old_id = json.loads(policy.read_text(encoding="utf-8"))["pending"][0]["id"]
+
+                        self.assertTrue(ui.click(START))
+                        ui.wait(lambda: ui.find_label(PENDING))
+                        self.assertTrue(ui.click(action))
+                        ui.wait(lambda: json.loads(scenario.read_text(encoding="utf-8"))["state"] == expected_state)
+                        saved_policy = json.loads(policy.read_text(encoding="utf-8"))
+                        self.assertFalse(
+                            any(item["purpose"] == "daily_rituals_post" for item in saved_policy["pending"]),
+                            f"{action} must purge the marked follow-up",
+                        )
+                        self.assertNotIn(old_id, [item["id"] for item in saved_policy["pending"]])
+
+                        self._confirm_new_trial(ui)
+                        ui.wait(lambda: ui.find_label("Essai 1 — Inactif"))
+                        receive_button = ui.find("push button", receive)
+                        self.assertIsNotNone(receive_button)
+                        self.assertFalse(receive_button.get_state_set().contains(Atspi.StateType.SENSITIVE))
+                        self.assertFalse(ui.click(receive), "the purged ID must not be receivable")
+                        self.assertEqual(json.loads(policy.read_text(encoding="utf-8"))["pending"], [])
+
+                        self.assertTrue(ui.click(prepare))
+                        ui.wait(lambda: len(json.loads(policy.read_text(encoding="utf-8"))["pending"]) == 1)
+                        new_id = json.loads(policy.read_text(encoding="utf-8"))["pending"][0]["id"]
+                        self.assertGreater(new_id, old_id)
+                        self.assertTrue(ui.click(receive))
+                        ui.wait(lambda: ui.find_label(follow_up))
+                        self.assertEqual(json.loads(store.read_text(encoding="utf-8"))["follow_up"]["queue_id"], new_id)
+                        self.assertEqual(json.loads(policy.read_text(encoding="utf-8"))["pending"], [])
+                        self.assertFalse(ui.click(receive), "a freshly delivered follow-up is still single-use")
 
     def test_idle_then_explicit_start_and_show_displays_constructive_reply(self):
         with self._trial() as (_, demo, _, _, scenario, env):
