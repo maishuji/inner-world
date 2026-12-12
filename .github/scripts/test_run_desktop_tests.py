@@ -19,7 +19,10 @@ SPEC.loader.exec_module(runner)
 
 class DesktopRunnerTests(unittest.TestCase):
     def test_allowlist_defaults_and_selection(self):
-        self.assertEqual(len(runner.select_tests([])), 6)
+        self.assertEqual(len(runner.select_tests([])), 7)
+        self.assertIn("tests/community_local.py", runner.TESTS)
+        self.assertEqual(runner.select_tests(["tests/community_local.py"]),
+                         ["tests/community_local.py"])
         self.assertEqual(runner.select_tests([runner.TESTS[0]]), [runner.TESTS[0]])
         for paths in (["../tests/community_demo.py"], ["tests/unknown.py"],
                       ["/bin/true"], [runner.TESTS[0]] * 2):
