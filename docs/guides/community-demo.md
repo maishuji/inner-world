@@ -13,7 +13,7 @@ cargo run --locked -- --community-demo "$tmpdir"
 
 The command requires exactly one existing directory; it does not create the directory. Use a disposable directory because the demo writes its synthetic state there. Closing the window exits without itself promising cancellation of pending scenario work. Use **Arrêter** to persist scenario cancellation before closing; a failed cancellation keeps the window open with an error. Launch again with the same directory to inspect persisted state. The normal Library startup is separate and does not open this demo.
 
-The demo stores `community-demo-thread.json` and `community-demo-permissions.json` in the selected directory. Scripted scenario state uses `community-scripted.json`. These are fixture files, not a user archive or notification queue. The shared policy format currently writes version 4. Older valid policy versions load with shared-interest approval off; a successful save upgrades them. Older application binaries reject newer policy versions rather than stripping state, so do not expect an older binary to reopen state upgraded by this one.
+The demo stores `community-demo-thread.json` and `community-demo-permissions.json` in the selected directory. Scripted scenario state uses `community-scripted.json`. These are fixture files, not a user archive or notification queue. The shared policy format currently writes version 5, with a strict purpose for each queued record. Valid versions 1–4 load without rewriting; versions 1–3 have interest approval off, while v4 retains its explicit approval. A successful save upgrades the policy. Thread v1 stays readable unchanged; receiving the fixed follow-up writes thread v2. Older application binaries reject newer policy versions rather than stripping state, so do not expect an older binary to reopen state upgraded by this one.
 
 ## Admission and contact controls
 
@@ -21,9 +21,19 @@ Admission is an explicit action. It admits the fixed synthetic identity (`person
 
 The fixed thread concerns daily rituals. Its separate **Autoriser les rituels du quotidien** approval starts off, including for policy versions 1–3. Admission, posting rights, interruption rights, introduction consent, interest approval, and local-stub disclosure approval are distinct decisions. The thread opens only when the required explicit approvals and posting conditions hold. Disabling the interest hides the thread and scripted persona content on refresh but retains the saved thread and reply; re-enabling restores that same reply. This is not live erasure of text already visible in another window.
 
-Contact settings include a 15-minute block, an indefinite block, and explicit unblock. Timed deadlines persist in UTC across restart. A block suppresses affected pending records and introduction state; expiry or unblock does not replay suppressed records. The separate headless queue API is not connected to the Community screen: it has a bounded ledger and an at-most-once drain, but is not display, delivery, or notification. A returned item cannot be recalled by a later block.
+Contact settings include a 15-minute block, an indefinite block, and explicit unblock. Timed deadlines persist in UTC across restart. A block suppresses affected pending records and introduction state; expiry or unblock does not replay suppressed records. Generic headless contacts remain separate from thread delivery. The single marked follow-up described below shares the bounded ledger but cannot be taken by generic drain; a generic contact cannot authorize a follow-up. Already returned or displayed content cannot be recalled by a later block.
 
 Displayed settings are snapshots. If another window changes the policy, a stale action is rejected; refresh and make a new explicit choice. Saves may report an error after atomic replacement has already taken effect, so reload and inspect the state rather than assume rollback. Cooperative directory locking coordinates participating app operations; it is not protection against arbitrary writers or a hostile filesystem.
+
+## Receive one queued local follow-up
+
+In an existing permitted thread, **Préparer un suivi local** queues one fixed direct-Rook post without displaying its text. **Recevoir le suivi local** explicitly attempts that displayed pending ID. Closing and reopening does not auto-deliver it. A delivered post carries its stable simulated author identity and current nickname and preserves the existing opening and owner reply. There is one follow-up slot, not a timeline, and no free-form, relayed or Kit post.
+
+Delivery rechecks the approved interest, admission, posting, blocks and scenario state under the directory lock. A refused marked item is suppressed; generic records remain untouched. Stop, the danger fixture and thread reset cancel marked work. Starting a new trial cannot revive an old cancelled ID. Resetting the thread clears its delivered slot and reply according to the existing confirmation.
+
+The fixed thread and ledger use the authoritative sibling names `community-demo-thread.json` and `community-demo-permissions.json`. Receive requires a valid existing thread: a missing/corrupt target fails without recreating that file or consuming its pending item. A read-only UI reload can still recreate a missing parent directory through policy inspection; it is not a promise of zero filesystem activity.
+
+Consumption is saved **before** replacing the thread under the same cooperative lock. This is at-most-once, not a two-file transaction: a policy-save error may already have consumed the ID, and a later thread-write error is reported as consumed but not delivered. The app does not requeue it or retry the append. A crash in that gap can lose the post; no power-loss or arbitrary-writer guarantee is made.
 
 ## Other fixed trials
 

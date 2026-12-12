@@ -28,9 +28,10 @@ cargo test --locked --no-default-features --test community_restart
 cargo test --locked --no-default-features --test community_queue_restart
 cargo test --locked --no-default-features --test community_scripted_restart
 cargo test --locked --no-default-features --test community_disclosure
+cargo test --locked --no-default-features --test community_delivery
 ```
 
-These respectively exercise synthetic thread restart/reset, queued suppression without replay, fixed scripted lifecycle, and the closed recording-stub consent boundary. They do not substitute for the normal-binary desktop suite.
+These respectively exercise synthetic thread restart/reset, queued suppression without replay, fixed scripted lifecycle, the closed recording-stub consent boundary, and exact-ID delivery of the fixed local follow-up. They do not substitute for the normal-binary desktop suite.
 
 ### Run individual GTK regressions
 
@@ -60,6 +61,8 @@ The subsequent approved-interest checkpoint, based on `c0a9df8`, retains those c
 
 The contact-controls checkpoint based on `ae3cca4` adds four desktop cases: nickname/rights persistence, timed block and unblock, stale settings recovery, and out-of-range deadline rendering. All **28 tests across six scripts** pass after those additions. Core tests inject the clock to verify eligibility one nanosecond before and exactly at expiry; desktop tests verify the visible future deadline and persistence without sleeping for 15 minutes. The policy schema stays at v4.
 
+The queued-follow-up checkpoint based on `21b2799` adds eight desktop cases for explicit receipt across restart, generic-record separation, block/no-replay, reset cancellation, Stop/danger cancellation, missing-thread handling, scripted revision refresh and revoked-access rendering. The complete suite now passes **36 desktop tests**. Core failure injection exercises errors before and after the actual policy rename and before thread replacement; at-most-once loss remains possible between consumption and append. This does not establish a general multi-person timeline or owner acceptance.
+
 The original session accessibility service returned a nonexistent socket and prevented discovery. Early diagnostic activation unexpectedly changed the desktop accessibility preference; it was restored to its original effective `false` value with the dconf key unset. The final runner avoids that settings-write path. Read-only checks after the successful suite confirmed the preference remained `false` and the key unset.
 
 AT-SPI emits existing deprecation/cache warnings; passing runs still require actual successful assertions. These results validate scripted interaction, not real-provider safety, Debian login delivery, or subjective owner acceptance. The normal-binary suite is a local command; this change does not add it to hosted CI.
@@ -75,7 +78,8 @@ Use disposable synthetic data only. Do not enter personal conversation material,
 5. Select the explicit danger simulation. Identify the guidance as application help, not persona speech or a claim that someone was notified. Reopen and verify the guidance remains. A separately confirmed new trial exits that scenario; cancelling must change nothing.
 6. In an eligible thread with the interest explicitly enabled and no stopped/danger scenario, review the local-only COM-07 stub terms, then cancel. In a separate approved synthetic trial, verify one recorded request with exactly the displayed fixed text. Exercise its simulated failure and then use a supplied local reply. No real send is available.
 7. Open **Réglages de la persona**. Select the supplied alternate nickname Rowan, change posting and interruption separately, and confirm the stable synthetic identity is unchanged after restart. Try a 15-minute block and read its deadline; reopen to verify it remains blocked, then explicitly unblock. Saved replies should remain. This does not enable notifications, and unblock does not replay suppressed contacts.
-8. Return to the thread without archiving anything. Report whether you would voluntarily revisit this space, and why or why not.
+8. In an eligible existing thread with no stopped/danger scenario, choose **Préparer un suivi local**. Close and reopen: no follow-up should have been delivered automatically. Explicitly choose **Recevoir le suivi local** and check its simulated author, the retained owner reply and persistence on another restart. In a separate fresh trial, block or Stop after preparing: that old ID must not reappear after unblock or a new trial. This is a fixed local post, not a provider response.
+9. Return to the thread without archiving anything. Report whether you would voluntarily revisit this space, and why or why not.
 
 Record the application commit, trial outcomes, confusion or unexpected behavior, and whether the experience merits another iteration. Do not put personal trial text or secrets in the report. Automated checks cannot supply this answer on the owner's behalf.
 
