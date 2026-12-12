@@ -218,7 +218,6 @@ fn change_interest(
 
 type ScriptedReload = Rc<dyn Fn()>;
 type DeferredScriptedReload = Rc<RefCell<Option<ScriptedReload>>>;
-type DeferredFollowUpRefresh = Rc<RefCell<Option<std::rc::Weak<dyn Fn()>>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FollowUpAvailability {
@@ -245,10 +244,84 @@ fn follow_up_availability(
     }
 }
 
-fn refresh_follow_up_controls(refresh: &DeferredFollowUpRefresh) {
-    let callback = refresh.borrow().as_ref().and_then(std::rc::Weak::upgrade);
-    if let Some(callback) = callback {
-        callback();
+#[derive(Clone)]
+struct FollowUpRefresh {
+    paths: ScenarioPaths,
+    policy_path: std::path::PathBuf,
+    thread_path: std::path::PathBuf,
+    thread: Rc<RefCell<Option<Thread>>>,
+    displayed_id: Rc<std::cell::Cell<Option<u64>>>,
+    scripted_view: Rc<RefCell<Option<ScenarioView>>>,
+    follow_up: gtk::Label,
+    prepare: gtk::Button,
+    receive: gtk::Button,
+}
+
+fn refresh_follow_up_projection(refresh: &FollowUpRefresh) {
+    let scenario_status = match scripted::inspect(&refresh.paths, SystemTime::now()) {
+        Ok(view) => {
+            let status = view.status;
+            *refresh.scripted_view.borrow_mut() = Some(view);
+            Some(status)
+        }
+        Err(_) => {
+            *refresh.scripted_view.borrow_mut() = None;
+            None
+        }
+    };
+    let (pending_id, queue_inspected) =
+        match actions::inspect_daily_rituals_post(&refresh.policy_path) {
+            Ok(id) => (id, true),
+            Err(_) => (None, false),
+        };
+    refresh.displayed_id.set(pending_id);
+    let policy = Policy::load(&refresh.policy_path).ok();
+    let current = policy
+        .as_ref()
+        .and_then(|policy| policy.get(PERSONA_ID).cloned());
+    let interest = actions::inspect_interest(&refresh.policy_path)
+        .ok()
+        .is_some_and(|selection| selection.enabled());
+    let thread = refresh.thread.borrow().clone();
+    let thread_exists = inspect_existing_thread_file(&refresh.thread_path).unwrap_or(false);
+    let thread_loaded =
+        thread.is_some() && thread_exists && scenario_status.is_some() && queue_inspected;
+    let permitted = interest && policy.as_ref().is_some_and(allowed);
+    let blocked = current
+        .as_ref()
+        .is_some_and(|settings| actively_blocked(settings.block, SystemTime::now()));
+    let slot_filled = thread
+        .as_ref()
+        .is_some_and(|thread| thread.follow_up().is_some());
+    let availability = follow_up_availability(
+        thread_loaded,
+        permitted,
+        current.as_ref().is_some_and(|settings| settings.may_post),
+        blocked,
+        slot_filled,
+        pending_id,
+        scenario_status,
+    );
+    refresh.prepare.set_sensitive(availability.prepare);
+    refresh.receive.set_sensitive(availability.receive);
+    if !thread_loaded || !permitted || blocked {
+        refresh.follow_up.set_text("");
+    } else if let Some(post) = thread.as_ref().and_then(Thread::follow_up) {
+        refresh.follow_up.set_text(&format!(
+            "Suivi reçu — {} ({}) : {} (identifiant local {}).",
+            current
+                .as_ref()
+                .map_or(NICKNAME, |settings| settings.nickname.as_str()),
+            post.author_id(),
+            post.text(),
+            post.queue_id()
+        ));
+    } else if pending_id.is_some() {
+        refresh.follow_up.set_text(
+            "Un suivi local est en attente. Aucun contenu n’est affiché avant sa réception explicite.",
+        );
+    } else {
+        refresh.follow_up.set_text("Aucun suivi local en attente.");
     }
 }
 
@@ -862,7 +935,6 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
             .set_text("Impossible de consulter l’état de l’introduction ; vérifiez la politique.");
         introduction_consult_button.set_sensitive(false);
     }
-    let follow_up_refresh: DeferredFollowUpRefresh = Rc::new(RefCell::new(None));
     let refresh = Rc::new({
         let scripted_view = scripted_view.clone();
         let introduction_status_widget = introduction_status_widget.clone();
@@ -979,20 +1051,8 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                         .is_some_and(|p| actively_blocked(p.block, SystemTime::now()));
                     *settings.borrow_mut() = current.clone();
                     if permitted {
-                        match inspect_existing_thread_file(&path) {
-                            Ok(true) => {
-                                match actions::open(&policy_path, &path, SystemTime::now()) {
-                                    Ok(thread) => *state.borrow_mut() = Some(thread),
-                                    Err(error) => {
-                                        *state.borrow_mut() = None;
-                                        status.set_text(&error_text(error));
-                                    }
-                                }
-                            }
-                            Ok(false) => {
-                                *state.borrow_mut() = None;
-                                status.set_text("Le fichier du fil existant est indisponible ou n’est pas un fichier ordinaire.");
-                            }
+                        match actions::open(&policy_path, &path, SystemTime::now()) {
+                            Ok(thread) => *state.borrow_mut() = Some(thread),
                             Err(error) => {
                                 *state.borrow_mut() = None;
                                 status.set_text(&error_text(error));
@@ -1108,8 +1168,6 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
             }
         }
     });
-    let refresh_callback: Rc<dyn Fn()> = refresh.clone();
-    *follow_up_refresh.borrow_mut() = Some(Rc::downgrade(&refresh_callback));
     refresh();
 
     {
@@ -1561,29 +1619,36 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
             dialog.present();
         });
     }
+    let follow_up_projection = FollowUpRefresh {
+        paths: scripted_paths.clone(),
+        policy_path: policy_path.clone(),
+        thread_path: path.clone(),
+        thread: state.clone(),
+        displayed_id: displayed_follow_up_id.clone(),
+        scripted_view: scripted_view.clone(),
+        follow_up: follow_up.clone(),
+        prepare: prepare_follow_up.clone(),
+        receive: receive_follow_up.clone(),
+    };
     let reload_scripted = Rc::new({
-        let follow_up_refresh = follow_up_refresh.clone();
         let paths = scripted_paths.clone();
         let current = scripted_view.clone();
         let status_label = scripted_status_label.clone();
         let content = scripted_content.clone();
         let guidance = scripted_guidance.clone();
         let restart = restart_scenario.clone();
-        move || {
-            match scripted::inspect(&paths, SystemTime::now()) {
-                Ok(view) => {
-                    render_scripted_view(&view, &status_label, &content, &guidance, &restart);
-                    *current.borrow_mut() = Some(view);
-                }
-                Err(error) => {
-                    *current.borrow_mut() = None;
-                    status_label.set_text(&scripted_error(error));
-                    content.set_text("");
-                    guidance.set_text("");
-                    restart.set_sensitive(false);
-                }
+        move || match scripted::inspect(&paths, SystemTime::now()) {
+            Ok(view) => {
+                render_scripted_view(&view, &status_label, &content, &guidance, &restart);
+                *current.borrow_mut() = Some(view);
             }
-            refresh_follow_up_controls(&follow_up_refresh);
+            Err(error) => {
+                *current.borrow_mut() = None;
+                status_label.set_text(&scripted_error(error));
+                content.set_text("");
+                guidance.set_text("");
+                restart.set_sensitive(false);
+            }
         }
     });
     let scripted_reload_callback: ScriptedReload = reload_scripted.clone();
@@ -1597,6 +1662,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let content = scripted_content.clone();
         let guidance = scripted_guidance.clone();
         let restart = restart_scenario.clone();
+        let projection = follow_up_projection.clone();
         start_scenario.connect_clicked(move |_| {
             let Some(view) = current.borrow().as_ref().cloned() else {
                 reload();
@@ -1611,10 +1677,12 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                 Ok(view) => {
                     render_scripted_view(&view, &status_label, &content, &guidance, &restart);
                     *current.borrow_mut() = Some(view);
+                    refresh_follow_up_projection(&projection);
                 }
                 Err(error) => {
                     reload();
                     status_label.set_text(&scripted_error(error));
+                    refresh_follow_up_projection(&projection);
                 }
             }
         });
@@ -1627,6 +1695,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let content = scripted_content.clone();
         let guidance = scripted_guidance.clone();
         let restart = restart_scenario.clone();
+        let projection = follow_up_projection.clone();
         show_pending.connect_clicked(move |_| {
             let Some(view) = current.borrow().as_ref().cloned() else {
                 reload();
@@ -1641,10 +1710,12 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                 Ok(view) => {
                     render_scripted_view(&view, &status_label, &content, &guidance, &restart);
                     *current.borrow_mut() = Some(view);
+                    refresh_follow_up_projection(&projection);
                 }
                 Err(error) => {
                     reload();
                     status_label.set_text(&scripted_error(error));
+                    refresh_follow_up_projection(&projection);
                 }
             }
         });
@@ -1657,7 +1728,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let content = scripted_content.clone();
         let guidance = scripted_guidance.clone();
         let restart = restart_scenario.clone();
-        let follow_up_refresh = follow_up_refresh.clone();
+        let projection = follow_up_projection.clone();
         stop_scenario.connect_clicked(move |_| {
             let result =
                 apply_scripted_monotonic(&paths, current.borrow().as_ref(), ScenarioCommand::Stop);
@@ -1665,11 +1736,12 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                 Ok(view) => {
                     render_scripted_view(&view, &status_label, &content, &guidance, &restart);
                     *current.borrow_mut() = Some(view);
-                    refresh_follow_up_controls(&follow_up_refresh);
+                    refresh_follow_up_projection(&projection);
                 }
                 Err(error) => {
                     reload();
                     status_label.set_text(&scripted_error(error));
+                    refresh_follow_up_projection(&projection);
                 }
             }
         });
@@ -1682,7 +1754,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let guidance = scripted_guidance.clone();
         let content = scripted_content.clone();
         let restart = restart_scenario.clone();
-        let follow_up_refresh = follow_up_refresh.clone();
+        let projection = follow_up_projection.clone();
         danger_scenario.connect_clicked(move |_| {
             let result = apply_scripted_monotonic(
                 &paths,
@@ -1693,11 +1765,12 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                 Ok(view) => {
                     render_scripted_view(&view, &status_label, &content, &guidance, &restart);
                     *current.borrow_mut() = Some(view);
-                    refresh_follow_up_controls(&follow_up_refresh);
+                    refresh_follow_up_projection(&projection);
                 }
                 Err(error) => {
                     reload();
                     status_label.set_text(&scripted_error(error));
+                    refresh_follow_up_projection(&projection);
                 }
             }
         });
@@ -1711,7 +1784,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let content = scripted_content.clone();
         let guidance = scripted_guidance.clone();
         let restart = restart_scenario.clone();
-        let follow_up_refresh = follow_up_refresh.clone();
+        let projection = follow_up_projection.clone();
         restart_scenario.connect_clicked(move |_| {
             let Some(view) = current.borrow().as_ref().cloned() else { reload(); return; };
             if matches!(view.status, ScenarioStatus::Idle | ScenarioStatus::Pending) {
@@ -1731,16 +1804,20 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
             let content = content.clone();
             let guidance = guidance.clone();
             let restart = restart.clone();
-            let follow_up_refresh = follow_up_refresh.clone();
+            let projection = projection.clone();
             dialog.connect_response(move |dialog, response| {
                 if response == gtk::ResponseType::Accept {
                     match scripted::restart_trial(&paths, &view.revision, SystemTime::now()) {
                         Ok(view) => {
                             render_scripted_view(&view, &status_label, &content, &guidance, &restart);
                             *current.borrow_mut() = Some(view);
-                            refresh_follow_up_controls(&follow_up_refresh);
+                            refresh_follow_up_projection(&projection);
                         }
-                        Err(error) => { reload(); status_label.set_text(&scripted_error(error)); }
+                        Err(error) => {
+                            reload();
+                            status_label.set_text(&scripted_error(error));
+                            refresh_follow_up_projection(&projection);
+                        }
                     }
                 }
                 dialog.close();
@@ -1756,7 +1833,7 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
         let content = scripted_content.clone();
         let guidance = scripted_guidance.clone();
         let restart = restart_scenario.clone();
-        let follow_up_refresh = follow_up_refresh.clone();
+        let projection = follow_up_projection.clone();
         let window = window.clone();
         move |_| {
             let result =
@@ -1765,12 +1842,13 @@ pub(crate) fn build(app: &gtk::Application, directory: &Path) {
                 Ok(view) => {
                     render_scripted_view(&view, &status_label, &content, &guidance, &restart);
                     *current.borrow_mut() = Some(view);
-                    refresh_follow_up_controls(&follow_up_refresh);
+                    refresh_follow_up_projection(&projection);
                     window.close();
                 }
                 Err(error) => {
                     reload();
                     status_label.set_text(&scripted_error(error));
+                    refresh_follow_up_projection(&projection);
                 }
             }
         }
