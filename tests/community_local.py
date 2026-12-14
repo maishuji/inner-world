@@ -1,4 +1,4 @@
-"""Normal-binary regression coverage for the in-memory local community UI.
+"""Normal-binary regression coverage for durable threads and session-only drafts in local Community.
 
 Build the normal binary first, then run through the private desktop runner:
     python3 .github/scripts/run_desktop_tests.py tests/community_local.py
@@ -7,6 +7,8 @@ Requires the runner's Linux graphical session, Python GI, and AT-SPI support.
 No provider is called: synthetic text is only entered and then discarded.
 """
 
+from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -60,90 +62,187 @@ class CommunityLocal(unittest.TestCase):
         )).resolve()
         self.assertTrue(self.binary.is_file(), f"Build the normal binary first: {self.binary}")
 
-    def test_disclosure_controls_empty_send_draft_discard_and_blank_restart(self):
-        with tempfile.TemporaryDirectory(prefix="carnet-community-local-") as temporary:
-            root = Path(temporary)
-            directories = {name: root / name
-                           for name in ("home", "data", "config", "cache")}
-            for directory in directories.values():
-                directory.mkdir(mode=0o700)
-            env = dict(os.environ)
-            for key, value in {
-                "HOME": directories["home"],
-                "XDG_DATA_HOME": directories["data"],
-                "XDG_CONFIG_HOME": directories["config"],
-                "XDG_CACHE_HOME": directories["cache"],
-                "GTK_A11Y": "atspi",
-            }.items():
-                env[key] = str(value)
-            for key in ("CARNET_ECHO_LIVE_GUI", "CARNET_ECHO_NOTE", "CARNET_ECHO_THEME",
-                        "CARNET_ECHO_TEST_BINARY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
-                        "CODEX_API_KEY", "GEMINI_API_KEY"):
-                env.pop(key, None)
+    def isolated_xdg(self):
+        temporary = tempfile.TemporaryDirectory(prefix="carnet-community-local-")
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        directories = {name: root / name
+                       for name in ("home", "data", "config", "cache")}
+        for directory in directories.values():
+            directory.mkdir(mode=0o700)
+        env = dict(os.environ)
+        for key, value in {
+            "HOME": directories["home"],
+            "XDG_DATA_HOME": directories["data"],
+            "XDG_CONFIG_HOME": directories["config"],
+            "XDG_CACHE_HOME": directories["cache"],
+            "GTK_A11Y": "atspi",
+        }.items():
+            env[key] = str(value)
+        for key in ("CARNET_ECHO_LIVE_GUI", "CARNET_ECHO_NOTE", "CARNET_ECHO_THEME",
+                    "CARNET_ECHO_TEST_BINARY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+                    "CODEX_API_KEY", "GEMINI_API_KEY"):
+            env.pop(key, None)
 
-            diagnostics = tempfile.TemporaryFile(mode="w+")
-            process = None
+        return directories, env
+
+    @contextmanager
+    def launch(self, env):
+        with tempfile.TemporaryFile(mode="w+") as diagnostics:
+            process = subprocess.Popen([str(self.binary), "--community-local"], env=env,
+                                       stdout=diagnostics, stderr=diagnostics)
             try:
-                for run in range(2):
-                    process = subprocess.Popen([str(self.binary), "--community-local"], env=env,
-                                               stdout=diagnostics, stderr=diagnostics)
-                    try:
-                        ui = self._UI(process, diagnostics)
-                        window = ui.wait(lambda: ui.find("frame", WINDOW_TITLE))
-                        disclosure = ui.text(window)
-                        for phrase in ("Persona artificielle", "effacée à la fermeture",
-                                       "Aucun accès à la Library",
-                                       "Seul Envoyer transmet du texte à Ollama"):
-                            self.assertIn(phrase, disclosure)
-                        self.assertIsNotNone(ui.find(None, "À propos de Rook"))
+                yield self._UI(process, diagnostics)
+            finally:
+                self._stop(process)
 
-                        transcript = ui.find(None, "Transcription de la conversation")
-                        composer = ui.find("text", "Composer un message")
-                        self.assertIsNotNone(transcript, "accessible transcript must be present")
-                        self.assertIsNotNone(composer, "accessible message composer must be present")
-                        for name in ("Envoyer le message à Rook",
-                                     "Annuler la génération en cours",
-                                     "Nouvelle conversation",
-                                     "Quitter Carnet Echo"):
-                            self.assertIsNotNone(ui.find("push button", name),
-                                                 f"accessible button {name!r} must be present")
+    def assert_startup_error(self, ui, title, detail, wrong_title):
+        ui.wait(lambda: ui.find_label(title))
+        ui.wait(lambda: ui.find_label(detail))
+        self.assertIsNone(ui.find_label(wrong_title))
+        self.assertIsNone(ui.find("frame", WINDOW_TITLE))
+        for control in ("Composer un message", "Envoyer le message à Rook", "Nouvelle conversation"):
+            self.assertIsNone(ui.find(None, control), f"Unexpected writable chat control: {control}")
+        # The GTK stock close label varies with the desktop locale.
+        buttons = [node for node in descendants(ui.app) if node.get_role_name() == "push button"]
+        self.assertEqual(len(buttons), 1)
+        self.assertTrue(buttons[0].get_action_iface().do_action(0))
+        self.assertEqual(ui.process.wait(timeout=5), 0)
 
-                        self.assertTrue(ui.click("Envoyer le message à Rook"))
-                        ui.wait(lambda: ui.find_label("Écrivez un message avant de l’envoyer."))
-                        self.assertEqual(transcript.get_child_count(), 0)
-                        self.assertEqual(ui.editable_text(composer), "")
+    def test_second_process_shows_busy_error_without_opening_writable_chat(self):
+        directories, env = self.isolated_xdg()
+        community = directories["data"] / "carnet-echo" / "community"
+        snapshot = community / "world.json"
+        lock = community / "world.lock"
+        with self.launch(env) as writer:
+            writer.wait(lambda: writer.find_label("Aucune conversation active"))
+            writer.click("Nouvelle conversation")
+            writer.wait(lambda: writer.find_label("Conversation locale. Aucun envoi automatique."))
+            original = snapshot.read_bytes()
+            lock_bytes = lock.read_bytes()
+            lock_inode = lock.stat().st_ino
+            with self.launch(env) as contender:
+                self.assert_startup_error(
+                    contender, "La communauté locale est déjà ouverte",
+                    "Fermez l’autre instance de Carnet Echo",
+                    "Impossible d’ouvrir les données de la communauté locale",
+                )
+            self.assertEqual(snapshot.read_bytes(), original)
+            self.assertEqual(lock.read_bytes(), lock_bytes)
+            self.assertEqual(lock.stat().st_ino, lock_inode)
+            self.assertIsNone(writer.process.poll())
+            writer.click("Quitter Carnet Echo")
+            self.assertEqual(writer.process.wait(timeout=5), 0)
 
-                        self.assertTrue(composer.get_editable_text_iface().set_text_contents(DRAFT))
-                        self.assertEqual(ui.editable_text(composer), DRAFT)
-                        self.assertEqual(transcript.get_child_count(), 0, "draft must not become a turn")
+    def test_corrupt_snapshot_shows_unreadable_error_without_opening_writable_chat(self):
+        directories, env = self.isolated_xdg()
+        app_data = directories["data"] / "carnet-echo"
+        app_data.mkdir(mode=0o700)
+        community = app_data / "community"
+        community.mkdir(mode=0o700)
+        snapshot = community / "world.json"
+        corrupt = b'{"version":1,"threads":'
+        with snapshot.open("xb") as file:
+            os.fchmod(file.fileno(), 0o600)
+            file.write(corrupt)
+        with self.launch(env) as ui:
+            self.assert_startup_error(
+                ui, "Impossible d’ouvrir les données de la communauté locale",
+                "Les données n’ont pas été remplacées",
+                "La communauté locale est déjà ouverte",
+            )
+        self.assertEqual(snapshot.read_bytes(), corrupt)
+        self.assertEqual({path.name for path in community.iterdir()}, {"world.lock", "world.json"})
+
+    def test_disclosure_controls_empty_send_and_durable_threads_without_drafts(self):
+        directories, env = self.isolated_xdg()
+        app_data = directories["data"] / "carnet-echo"
+        community = app_data / "community"
+        snapshot_path = community / "world.json"
+        first_snapshot = None
+        diagnostics = tempfile.TemporaryFile(mode="w+")
+        process = None
+        try:
+            for run in range(2):
+                process = subprocess.Popen([str(self.binary), "--community-local"], env=env,
+                                           stdout=diagnostics, stderr=diagnostics)
+                try:
+                    ui = self._UI(process, diagnostics)
+                    window = ui.wait(lambda: ui.find("frame", WINDOW_TITLE))
+                    disclosure = ui.text(window)
+                    for phrase in ("Persona artificielle", "Brouillons non enregistrés",
+                                   "Aucun accès à la Library",
+                                   "Seul Envoyer transmet vos messages à Ollama"):
+                        self.assertIn(phrase, disclosure)
+                    self.assertIsNotNone(ui.find(None, "À propos de Rook"))
+
+                    transcript = ui.find(None, "Transcription de la conversation")
+                    composer = ui.find("text", "Composer un message")
+                    self.assertIsNotNone(transcript, "accessible transcript must be present")
+                    self.assertIsNotNone(composer, "accessible message composer must be present")
+                    for name in ("Envoyer le message à Rook",
+                                 "Annuler la génération en cours",
+                                 "Nouvelle conversation",
+                                 "Quitter Carnet Echo"):
+                        self.assertIsNotNone(ui.find("push button", name),
+                                             f"accessible button {name!r} must be present")
+
+                    if run == 0:
+                        ui.wait(lambda: ui.find_label("Aucune conversation active"))
                         self.assertTrue(ui.click("Nouvelle conversation"))
-                        ui.wait(lambda: ui.find_label("Conversation en mémoire. Aucun envoi automatique."))
-                        self.assertEqual(ui.editable_text(composer), "", "New must open with an empty draft")
-                        self.assertEqual(transcript.get_child_count(), 0)
-                        self.assertTrue(composer.get_editable_text_iface().set_text_contents(DRAFT))
-                        self.assertTrue(ui.click("Quitter Carnet Echo"))
-                        self.assertEqual(process.wait(timeout=5), 0)
-                    except Exception:
-                        diagnostics.seek(0)
-                        print("Application diagnostics:", diagnostics.read())
-                        raise
-                    finally:
-                        self._stop(process)
-                        process = None
+                    ui.wait(lambda: ui.find_label("Conversation locale. Aucun envoi automatique."))
+                    self.assertEqual(ui.editable_text(composer), "",
+                                     "Draft must not survive restart")
+                    self.assertTrue(ui.click("Envoyer le message à Rook"))
+                    ui.wait(lambda: ui.find_label("Écrivez un message avant de l’envoyer."))
+                    self.assertEqual(transcript.get_child_count(), 0)
 
-                # GTK/IBus/Mesa may create their own directories and shader caches.
-                # Check app-owned state and the synthetic draft, not all toolkit writes.
-                for name in ("home", "data", "config", "cache"):
+                    self.assertTrue(composer.get_editable_text_iface().set_text_contents(DRAFT))
+                    self.assertEqual(ui.editable_text(composer), DRAFT)
+                    self.assertEqual(transcript.get_child_count(), 0, "draft must not become a turn")
+                    if run == 0:
+                        self.assertTrue(ui.click("Nouvelle conversation"))
+                        ui.wait(lambda: ui.editable_text(composer) == "")
+                        self.assertEqual(ui.editable_text(composer), "", "New must open with an empty draft")
+                        self.assertTrue(composer.get_editable_text_iface().set_text_contents(DRAFT))
+                    self.assertTrue(ui.click("Quitter Carnet Echo"))
+                    self.assertEqual(process.wait(timeout=5), 0)
+                    self.assertEqual({path.name for path in app_data.iterdir()}, {"community"})
+                    self.assertEqual({path.name for path in community.iterdir()},
+                                     {"world.lock", "world.json"})
+                    self.assertTrue((community / "world.lock").is_file())
+                    snapshot = snapshot_path.read_bytes()
+                    if run == 0:
+                        first_snapshot = snapshot
+                        self.assertEqual(json.loads(snapshot)["threads"], {
+                            thread: {"persona_id": "rook", "archived": False, "history": []}
+                            for thread in ("1", "2")
+                        })
+                    else:
+                        self.assertEqual(snapshot, first_snapshot,
+                                         "Restart and drafts must not rewrite the snapshot")
+                except Exception:
+                    diagnostics.seek(0)
+                    print("Application diagnostics:", diagnostics.read())
+                    raise
+                finally:
+                    self._stop(process)
+                    process = None
+
+            # GTK/IBus/Mesa may create their own directories and shader caches.
+            # Check app-owned state and the synthetic draft, not all toolkit writes.
+            for name in ("home", "data", "config", "cache"):
+                if name != "data":
                     self.assertFalse((directories[name] / "carnet-echo").exists(),
                                      f"local UI must not create Carnet Echo state in {name}")
-                    for path in directories[name].rglob("*"):
-                        if path.is_file():
-                            self.assertNotIn(DRAFT.encode(), path.read_bytes(),
-                                             f"draft persisted in {path}")
-            finally:
-                if process is not None:
-                    self._stop(process)
-                diagnostics.close()
+                for path in directories[name].rglob("*"):
+                    if path.is_file():
+                        self.assertNotIn(DRAFT.encode(), path.read_bytes(),
+                                         f"draft persisted in {path}")
+        finally:
+            if process is not None:
+                self._stop(process)
+            diagnostics.close()
 
     @staticmethod
     def _stop(process):

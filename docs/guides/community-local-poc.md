@@ -24,7 +24,7 @@ No directory argument is accepted. Launching without arguments still opens the L
 2. Write freely in **Votre message** and press **Enter** or choose **Envoyer**. Press **Shift+Enter** to add a line break. Uncheck **Envoyer avec Entrée** to make Enter insert a line break instead; the checkbox applies to the current window. For example: “J’aimerais trouver un petit rituel pour passer du travail au temps libre, sans en faire une nouvelle obligation.”
 3. Your message appears immediately in the transcript with a notice that Rook is preparing a reply. The notice is replaced by the complete reply. Rook’s Markdown is formatted without loading linked resources. The transcript scrolls to the start of the latest reply; if more text is below, **Voir la suite ↓** advances by roughly one page. Rook’s cards sit on the left and yours on the right, with bold speaker labels. The Sombre and Cerise themes also distinguish the cards by tint. Text can be selected within each card, and your own messages are displayed as typed. The composer is temporarily read-only during generation; output is not streamed. You can disagree or change direction in your next message.
 4. Choose **Annuler** to stop waiting. The submitted draft remains available for editing after request cleanup. If the request fails or is cancelled, the pending turn disappears from the transcript and returns to the composer as a draft. It is not added to the context of later messages.
-5. Choose **Nouvelle conversation** to open a blank thread without losing the current one. Use the selector next to **Conversation** to return to another thread. Each thread keeps its own draft and completed exchanges in memory. Use **Supprimer ce fil…** to explicitly discard a thread. While Rook is replying, wait for the reply or cancel and wait for cleanup before switching, creating, or deleting a thread. **Quitter** or closing the window cancels an active request and discards all threads in that window.
+5. Choose **Nouvelle conversation** to open a blank thread. Active threads and completed exchanges survive restart. Use **Archives** to read, restore, or permanently delete archived threads. Use **Paramètres** to block Rook or unblock a listed persona. Blocking keeps history readable and cancels an affected pending reply; unblocking does not resend it.
 
 There is no automatic opening message, background follow-up, introduction, notification or obligation to return. Requests begin only with **Envoyer**.
 
@@ -44,7 +44,9 @@ The app lists installed GGUF candidates on startup and checks local GGUF text-ge
 
 Model inventory (`/api/tags`) and inspection (`/api/show`) send no conversation text. Chat goes directly to **`http://127.0.0.1:11434/api/chat`**, bypassing HTTP proxy settings and curl configuration. The request contains Rook's French persona instruction with the selected model name, the completed exchanges in the active thread, and the message you explicitly send. There are no tools, Library excerpts, filesystem browsing, credentials, remote connectors, automatic retries or provider fallback.
 
-The app does not intentionally write a conversation, draft or session history to disk. A new window or a restart starts empty. No transcript is automatically archived to the Library, and there is no recovery after closing. Clearing or closing releases application-held text; this is **not secure memory erasure**. The Ollama daemon is a separate process: its logging/configuration, OS swap and crash dumps are outside this app's retention guarantee. A loopback address does not authenticate the listening service or establish how it is configured.
+Live Community saves threads, archives and persona blocks in `carnet-echo/community/world.json` under the desktop user-data directory (normally `$XDG_DATA_HOME`, or `~/.local/share`). Drafts and pending replies are not saved. Only one writable Community instance can open this store. An unreadable store is not replaced with an empty one.
+
+**Paramètres → Débogage → Réinitialiser le monde…** clears the live Community store and its in-memory drafts after confirmation. It does not touch Library metadata, source Markdown, demo fixtures or installed Ollama models. Permanent deletion and reset offer no in-app recovery and are not secure disk erasure. Daemon logs, external backups, swap and crash dumps are outside this guarantee.
 
 Cancellation terminates and reaps the local curl client before normal app shutdown completes. Disconnecting the client does **not** prove that Ollama immediately stops inference. This is not a real-time crisis service, arbitrary-text safety classifier, or guarantee that generated replies follow the persona instruction. Stop using a reply that is inappropriate or unhelpful.
 
@@ -74,7 +76,7 @@ Technical readiness and passing tests do not establish product usefulness. After
 
 ## Validation boundaries
 
-The default Rust tests use synthetic requests and fake processes/loopback HTTP listeners; they do not call Ollama. Ignored GTK tests inject a fake engine and run one test per process. The normal-binary desktop check exercises entry, disclosure, creation of a blank thread and restart without drafts without calling a model:
+The default Rust tests use synthetic requests and fake processes/loopback HTTP listeners; they do not call Ollama. Ignored GTK tests inject a fake engine and run one test per process. The normal-binary desktop check exercises entry, disclosure, thread persistence and restart without drafts without calling a model:
 
 ```sh
 cargo build --locked
