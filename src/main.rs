@@ -4,9 +4,85 @@ mod library_ui;
 mod markdown;
 mod theme;
 
-use carnet_echo::codex;
+use carnet_echo::{codex, community_memory::WorldStore};
 use gtk::{glib, prelude::*};
-use std::{ffi::OsString, path::PathBuf};
+use std::{
+    ffi::OsString,
+    fs::{self, DirBuilder},
+    io,
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    path::{Component, Path, PathBuf},
+};
+
+fn open_community(data_dir: &Path) -> io::Result<WorldStore> {
+    let uid = gtk::gio::Credentials::new()
+        .unix_user()
+        .map_err(io::Error::other)?;
+    if !data_dir.is_absolute()
+        || data_dir
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid application data path",
+        ));
+    }
+    let data_dir: PathBuf = data_dir.components().collect();
+    let mut path = PathBuf::new();
+    for component in data_dir.components() {
+        path.push(component);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match DirBuilder::new().mode(0o700).create(&path) {
+                    Ok(()) => fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?,
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                    Err(error) => return Err(error),
+                }
+                fs::symlink_metadata(&path)?
+            }
+            Err(error) => return Err(error),
+        };
+        let trusted_owner = metadata.uid() == uid || (path != data_dir && metadata.uid() == 0);
+        // A trusted sticky ancestor (e.g. /tmp) protects the owned child we
+        // check on the next iteration. The application directory itself must
+        // never be writable by other users.
+        let trusted_mode =
+            metadata.mode() & 0o022 == 0 || (path != data_dir && metadata.mode() & 0o1000 != 0);
+        if !metadata.is_dir() || !trusted_owner || !trusted_mode {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("untrusted application data path: {}", path.display()),
+            ));
+        }
+    }
+    WorldStore::open(&data_dir)
+}
+
+fn community_startup_error(app: &gtk::Application, error: &io::Error) {
+    let title = if error.kind() == io::ErrorKind::WouldBlock {
+        "La communauté locale est déjà ouverte"
+    } else {
+        "Impossible d’ouvrir les données de la communauté locale"
+    };
+    eprintln!("{title}: {error}");
+    let detail = if error.kind() == io::ErrorKind::WouldBlock {
+        "Fermez l’autre instance de Carnet Echo avant de relancer la communauté locale.".into()
+    } else {
+        format!("Les données n’ont pas été remplacées. Vérifiez le dossier de données et ses permissions avant de relancer.\n{error}")
+    };
+    let dialog = gtk::MessageDialog::builder()
+        .application(app)
+        .modal(true)
+        .message_type(gtk::MessageType::Error)
+        .text(title)
+        .secondary_text(detail)
+        .buttons(gtk::ButtonsType::Close)
+        .build();
+    dialog.connect_response(|dialog, _| dialog.destroy());
+    dialog.present();
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Startup {
@@ -74,7 +150,16 @@ fn main() -> glib::ExitCode {
             );
         }
         Startup::CommunityDemo(directory) => community_ui::build(app, directory),
-        Startup::CommunityLocal => community_local_ui::build(app),
+        Startup::CommunityLocal => {
+            if let Some(window) = app.active_window() {
+                window.present();
+            } else {
+                match open_community(&glib::user_data_dir().join("carnet-echo")) {
+                    Ok(store) => community_local_ui::build(app, store),
+                    Err(error) => community_startup_error(app, &error),
+                }
+            }
+        }
     });
     app.run_with_args(&["carnet-echo"])
 }
@@ -82,6 +167,31 @@ fn main() -> glib::ExitCode {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn community_startup_creates_private_data_and_preserves_a_shared_library_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("carnet-echo");
+        let store = open_community(&path).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(
+            open_community(&path).err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(store);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut store = open_community(&path).unwrap();
+        store.create("rook").unwrap();
+        drop(store);
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o755);
+        let snapshot = path.join("community/world.json");
+        fs::write(&snapshot, b"unreadable snapshot").unwrap();
+        assert_eq!(
+            open_community(&path).err().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read(snapshot).unwrap(), b"unreadable snapshot");
+    }
 
     #[test]
     fn no_arguments_keep_standard_library_startup() {

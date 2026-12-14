@@ -18,7 +18,7 @@ cargo run --locked -- --community-local
 make run
 ```
 
-Write a message and choose **Envoyer**. The interface is currently in French. You can switch among separate conversations and drafts in the same window. Inner World does not save them: closing the window discards their in-app history. Ollama's own logging and operating-system retention are outside that guarantee. There is no Library access or remote fallback. See the [local POC guide](docs/guides/community-local-poc.md) for what is sent, limits, and trial guidance.
+Write a message and choose **Envoyer**. The interface is currently in French. You can switch among separate conversations and drafts in the same window. Completed exchanges and explicit thread actions are saved locally. Closing the window discards unsent drafts and pending requests, not saved threads. There is no Library access or remote fallback. See the [local POC guide](docs/guides/community-local-poc.md) for what is sent, limits, and trial guidance.
 
 ## Overview
 
@@ -50,7 +50,7 @@ This produces `target/debug/carnet-echo`. No prebuilt binaries or installer are 
 
 Use **Thème** in the window’s title bar to choose **Système**, **Sombre** or **Cerise**. The choice applies to the current window; **Système** leaves colors to GTK and your desktop accessibility settings. See the [appearance and accessibility notes](docs/guides/community-local-poc.md#appearance-and-accessibility).
 
-- **Local conversation:** launch with `cargo run --locked -- --community-local` or `make run`. Each explicit send gives the local Ollama service Rook's fixed persona instruction, your message, and the completed exchanges in the selected thread. There is no remote fallback, automatic archiving, background follow-up, or conversation recovery after closing. The context can fill before eight exchanges; see the [local POC guide](docs/guides/community-local-poc.md) for complete limits and data-handling boundaries.
+- **Local conversation:** launch with `cargo run --locked -- --community-local` or `make run`. Each explicit send gives the local Ollama service Rook's fixed persona instruction, your message, and the completed exchanges in the selected thread. There is no remote fallback, automatic archiving, background follow-up, or automatic Library export. The context can fill before eight exchanges; see the [local POC guide](docs/guides/community-local-poc.md) for complete limits and data-handling boundaries.
 - **Library:** run `make run-library` to preserve the Library entry path; set `NOTES=/path/to/markdown` to open a folder. Launching the binary without arguments also preserves the existing Library behavior. Open a Markdown folder to browse and search notes. Theme suggestions are a separate optional remote action: review and explicitly confirm an excerpt before sending it. See [Library usage](docs/guides/library-usage.md).
 - **Synthetic Community demo:** a separate, older developer validation screen uses authored content and supplied replies. It is not the local model POC; see the [demo guide](docs/guides/community-demo.md) before trying it.
 
