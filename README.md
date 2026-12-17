@@ -44,7 +44,17 @@ From the cloned repository, build the GTK application with:
 cargo build --locked
 ```
 
-This produces `target/debug/carnet-echo`. No prebuilt binaries or installer are provided. Compatibility identifiers are unchanged: executable `carnet-echo`, GTK application ID `org.carnetecho.CarnetEcho`, and Library metadata under the user-data directory at `carnet-echo/themes.json`. The [local POC guide](docs/guides/community-local-poc.md) covers its runtime requirements; the [Library guide](docs/guides/library-usage.md) explains opening a Markdown folder.
+This produces `target/debug/carnet-echo`. Compatibility identifiers are unchanged: executable `carnet-echo`, GTK application ID `org.carnetecho.CarnetEcho`, and Library metadata under the user-data directory at `carnet-echo/themes.json`. The [local POC guide](docs/guides/community-local-poc.md) covers its runtime requirements; the [Library guide](docs/guides/library-usage.md) explains opening a Markdown folder.
+
+### Install an optimized local build on Debian 12
+
+With the build prerequisites above plus `make`, Python 3.11+, `dpkg-dev` and `binutils`, run `make deb` from the checkout. This builds the current working tree, including uncommitted changes, and writes a timestamped `.deb` and SHA-256 checksum under `target/debian/`. Run the exact `sudo apt install ./target/debian/…` command printed by the build. The package is for local testing, not a signed public release.
+
+Close the development app first. Search for **Inner World** in the application menu to open local Community, or use the launcher’s **Open Library** action where supported. The package uses the same local data as `make run`. If you need to downgrade, back up `carnet-echo/community/world.json` under your user-data directory before first launch: older builds may reject saved summaries or reply length-limit markers. This build reads older snapshots without those fields. Ollama and models are not bundled.
+
+**Upgrades:** Close the app and install the newer `.deb` directly. Keep the package name `inner-world` and increase the Debian version for each upgrade. APT replaces the old executable and launcher in place; do not uninstall first. `sudo apt remove inner-world` removes the application and launcher without deleting your conversations.
+
+**Data compatibility:** Packages must not modify users’ home directories. Before shipping an incompatible data change, document the affected versions, downgrade limits and recovery steps. The app must warn each affected user before conversion or make a verified, private backup before writing the new format. Never silently reset an incompatible store. For a manual backup, close all instances and copy `carnet-echo/community/world.json` and `carnet-echo/themes.json` (if present) from `$XDG_DATA_HOME` (default `~/.local/share`) to a private directory. To roll back, close the app, preserve the newer files separately, then restore the matching backup to the original paths. Restoring an older snapshot will not include later changes.
 
 ## Usage
 
