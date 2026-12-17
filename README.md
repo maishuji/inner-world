@@ -89,4 +89,4 @@ Use synthetic examples for tests and keep personal notes outside the repository.
 
 ## License
 
-This project is licensed under the MIT License; see [`LICENSE`](LICENSE) for the full text. The license applies to this project's code and documentation. Dependencies, Ollama, and model weights have their own terms. The initial `0.1.0-alpha.1` source prerelease is planned but has not been published; no versioned release artifact is available yet.
+This project is licensed under the MIT License; see [`LICENSE`](LICENSE) for the full text. The license applies to this project's code and documentation. Dependencies, Ollama, and model weights have their own terms. See the [changelog](CHANGELOG.md) for upgrade notes and [GitHub Releases](https://github.com/maishuji/inner-world/releases) for published source previews.
