@@ -8,7 +8,7 @@ Inner World is an early Linux desktop project, growing out of Carnet Echo. Its f
 
 ### Try the local Community POC
 
-You need Linux with a graphical session, Rust and Cargo 1.89 or newer, GTK 4 development libraries, `pkg-config`, `/usr/bin/curl`, and a local Ollama service with an installed GGUF chat model, such as `qwen2.5:14b` (the default). The app does not download the model or start Ollama. For offline use, [disable cloud features on the Ollama daemon](https://docs.ollama.com/faq#how-do-i-disable-ollama-s-cloud-features); a loopback address does not enforce offline inference.
+You need Linux with a graphical session, Rust and Cargo 1.89 or newer, GTK 4 development libraries, `pkg-config`, `/usr/bin/curl`, and a local Ollama service with an installed GGUF chat model, such as `qwen2.5:14b` (the default). The app does not download the model or start Ollama. For offline use, [disable cloud features on the Ollama daemon](https://docs.ollama.com/faq#how-do-i-disable-ollama-cloud-features); a loopback address does not enforce offline inference.
 
 ```sh
 git clone https://github.com/maishuji/inner-world.git
@@ -36,7 +36,7 @@ The app keeps the `carnet-echo` executable and data identity for compatibility. 
 
 ## Installation
 
-The supported path for this POC is to build from source on Linux. Use Rust/Cargo **1.89 or newer**, `pkg-config`, GTK 4 development libraries, and a graphical session to run the desktop app. The local Community POC additionally requires `/usr/bin/curl`, a running local Ollama service, and at least one installed GGUF chat model. Choose it under **Modèle local**. Install and administer Ollama and its model separately; the app does not start the service or download models.
+The supported path for this POC is to build from source on Linux. Use Rust/Cargo **1.89 or newer**, `pkg-config`, GTK 4 development libraries, and a graphical session to run the desktop app. The local Community POC additionally requires `/usr/bin/curl`, a running local Ollama service, and at least one installed GGUF chat model. Choose it under **Modèle : …**. The POC requires a 12,288-token context window. Install and administer Ollama and its model separately; the app does not start the service or download models.
 
 From the cloned repository, build the GTK application with:
 
@@ -50,7 +50,9 @@ This produces `target/debug/carnet-echo`. No prebuilt binaries or installer are 
 
 Use **Thème** in the window’s title bar to choose **Système**, **Sombre** or **Cerise**. The choice applies to the current window; **Système** leaves colors to GTK and your desktop accessibility settings. See the [appearance and accessibility notes](docs/guides/community-local-poc.md#appearance-and-accessibility).
 
-- **Local conversation:** launch with `cargo run --locked -- --community-local` or `make run`. Each explicit send gives the local Ollama service Rook's fixed persona instruction, your message, and the completed exchanges in the selected thread. There is no remote fallback, automatic archiving, background follow-up, or automatic Library export. The context can fill before eight exchanges; see the [local POC guide](docs/guides/community-local-poc.md) for complete limits and data-handling boundaries.
+- **Local conversation:** launch with `cargo run --locked -- --community-local` or `make run`. Each explicit send uses your message and a bounded window of the selected thread. When older exchanges no longer fit, the same local model can summarize them without replacing the original transcript. Inspect the saved summary under **Mémoire du fil**. There is no remote fallback, automatic archiving, background follow-up, or automatic Library export. See the [local POC guide](docs/guides/community-local-poc.md) for limits and data handling.
+- **Reply length:** In **Paramètres → Longueur maximale des réponses**, choose **Courte** (512 tokens), **Normale** (1,024), **Détaillée** (2,048, the default each session) or **Étendue** (4,096). Summaries use a separate 512-token limit. Each inference has a 600-second deadline.
+- **Interrupted replies:** Only the latest reply can be continued, and only if Ollama reported a length stop. Choose **Continuer la réponse** to ask the currently selected model to extend it in place. This sends the original question and a bounded tail of the reply, not your draft. **Annuler** keeps the saved reply and draft intact. The [combined reply limit](docs/guides/community-local-poc.md#reply-length-and-continuation) is 16 KiB.
 - **Library:** run `make run-library` to preserve the Library entry path; set `NOTES=/path/to/markdown` to open a folder. Launching the binary without arguments also preserves the existing Library behavior. Open a Markdown folder to browse and search notes. Theme suggestions are a separate optional remote action: review and explicitly confirm an excerpt before sending it. See [Library usage](docs/guides/library-usage.md).
 - **Synthetic Community demo:** a separate, older developer validation screen uses authored content and supplied replies. It is not the local model POC; see the [demo guide](docs/guides/community-demo.md) before trying it.
 

@@ -2,6 +2,7 @@ mod community_local_ui;
 mod community_ui;
 mod library_ui;
 mod markdown;
+mod text_zoom;
 mod theme;
 
 use carnet_echo::{codex, community_memory::WorldStore};

@@ -16,8 +16,6 @@ pub use context::{continue_answer, prepare_reply, prepare_reply_with_limit, Cont
 pub const MODEL: &str = "qwen2.5:14b";
 /// Maximum UTF-8 bytes in any user turn.
 pub const MAX_USER_BYTES: usize = 4096;
-/// Maximum user turns in one request, including the pending turn.
-pub const MAX_EXCHANGES: usize = 8;
 const MAX_MODEL_BYTES: usize = 160;
 const NUM_CTX: usize = 12_288;
 const CHAT_TIMEOUT: Duration = Duration::from_secs(600);

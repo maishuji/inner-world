@@ -53,13 +53,22 @@ pub fn preview(markdown: &str, title: &str) -> String {
     }
 }
 
+const HEADINGS: [(&str, f64); 6] = [
+    ("md-h1", 1.65),
+    ("md-h2", 1.4),
+    ("md-h3", 1.25),
+    ("md-h4", 1.15),
+    ("md-h5", 1.08),
+    ("md-h6", 1.0),
+];
+
 /// Renders Markdown into a GTK text buffer without loading linked resources.
 pub fn render(buffer: &gtk::TextBuffer, markdown: &str) {
     let table = buffer.tag_table();
     let style = |name| table.lookup(name);
     if style("md-h1").is_none() {
-        for (index, scale) in [1.65, 1.4, 1.25, 1.15, 1.08, 1.0].into_iter().enumerate() {
-            table.add(&make_tag(&format!("md-h{}", index + 1), |tag| {
+        for (name, scale) in HEADINGS {
+            table.add(&make_tag(name, |tag| {
                 tag.set_weight(700);
                 tag.set_scale(scale);
             }));
@@ -91,9 +100,60 @@ pub fn render(buffer: &gtk::TextBuffer, markdown: &str) {
         }
     }
 
+    let (output, spans) = parse(markdown);
+    buffer.set_text(&output);
+    for (start, end, name) in spans {
+        if let Some(tag) = style(name) {
+            apply_tag(buffer, &output, start, end, &tag);
+        }
+    }
+}
+
+/// Use a height-for-width label for chat so shrinking the text or widening the
+/// window also shrinks the bubble. Pango indexes the same UTF-8 bytes as parse.
+pub(crate) fn render_chat(label: &gtk::Label, markdown: &str) {
+    use gtk::pango::{
+        AttrFloat, AttrInt, AttrList, AttrString, Attribute, Style, Underline, Weight,
+    };
+    let (output, spans) = parse(markdown);
+    let text = output.trim_end_matches('\n');
+    let attributes = AttrList::new();
+    for (start, end, name) in spans {
+        let end = end.min(text.len());
+        if start >= end {
+            continue;
+        }
+        let add = |mut attr: Attribute| {
+            attr.set_start_index(start as u32);
+            attr.set_end_index(end as u32);
+            attributes.insert(attr);
+        };
+        match name {
+            "md-strong" => add(AttrInt::new_weight(Weight::Bold).into()),
+            "md-quote" | "md-emphasis" => add(AttrInt::new_style(Style::Italic).into()),
+            "md-code" | "md-code-block" | "md-table" => {
+                add(AttrString::new_family("monospace").into())
+            }
+            "md-strike" => add(AttrInt::new_strikethrough(true).into()),
+            "md-link" => add(AttrInt::new_underline(Underline::Single).into()),
+            _ => {
+                if let Some((_, scale)) = HEADINGS.iter().find(|(heading, _)| *heading == name) {
+                    add(AttrInt::new_weight(Weight::Bold).into());
+                    add(AttrFloat::new_scale(*scale).into());
+                }
+            }
+        }
+    }
+    label.set_text(text);
+    label.set_attributes(Some(&attributes));
+}
+
+type Span = (usize, usize, &'static str);
+
+fn parse(markdown: &str) -> (String, Vec<Span>) {
     let mut output = String::new();
-    let mut active: Vec<(TagEnd, usize, gtk::TextTag)> = Vec::new();
-    let mut spans: Vec<(usize, usize, gtk::TextTag)> = Vec::new();
+    let mut active: Vec<(TagEnd, usize, &'static str)> = Vec::new();
+    let mut spans: Vec<Span> = Vec::new();
     let mut lists: Vec<Option<u64>> = Vec::new();
 
     let mut events = Parser::new_ext(
@@ -106,19 +166,15 @@ pub fn render(buffer: &gtk::TextBuffer, markdown: &str) {
                 ensure_block_gap(&mut output);
                 let start = output.len();
                 let header_end = append_table(&mut output, &alignments, &mut events);
-                if let Some(tag) = style("md-table") {
-                    spans.push((start, output.len(), tag));
-                }
-                if let Some(tag) = style("md-strong") {
-                    spans.push((start, header_end, tag));
-                }
+                spans.push((start, output.len(), "md-table"));
+                spans.push((start, header_end, "md-strong"));
                 ensure_block_gap(&mut output);
             }
             Event::Start(tag) => {
                 let formatting = match &tag {
                     Tag::Heading { level, .. } => {
                         ensure_block_gap(&mut output);
-                        style(match level {
+                        Some(match level {
                             HeadingLevel::H1 => "md-h1",
                             HeadingLevel::H2 => "md-h2",
                             HeadingLevel::H3 => "md-h3",
@@ -127,17 +183,17 @@ pub fn render(buffer: &gtk::TextBuffer, markdown: &str) {
                             HeadingLevel::H6 => "md-h6",
                         })
                     }
-                    Tag::Strong => style("md-strong"),
-                    Tag::Emphasis => style("md-emphasis"),
-                    Tag::Strikethrough => style("md-strike"),
-                    Tag::Link { .. } | Tag::Image { .. } => style("md-link"),
+                    Tag::Strong => Some("md-strong"),
+                    Tag::Emphasis => Some("md-emphasis"),
+                    Tag::Strikethrough => Some("md-strike"),
+                    Tag::Link { .. } | Tag::Image { .. } => Some("md-link"),
                     Tag::BlockQuote(_) => {
                         ensure_block_gap(&mut output);
-                        style("md-quote")
+                        Some("md-quote")
                     }
                     Tag::CodeBlock(_) => {
                         ensure_block_gap(&mut output);
-                        style("md-code-block")
+                        Some("md-code-block")
                     }
                     Tag::List(start) => {
                         lists.push(*start);
@@ -192,9 +248,7 @@ pub fn render(buffer: &gtk::TextBuffer, markdown: &str) {
                 let start = output.len();
                 output.push_str(&text);
                 if start < output.len() {
-                    if let Some(code) = style("md-code") {
-                        spans.push((start, output.len(), code));
-                    }
+                    spans.push((start, output.len(), "md-code"));
                 }
             }
             Event::SoftBreak => output.push('\n'),
@@ -206,15 +260,12 @@ pub fn render(buffer: &gtk::TextBuffer, markdown: &str) {
             Event::FootnoteReference(label) => output.push_str(&format!("[{}]", label)),
         }
     }
-    buffer.set_text(&output);
     for (_, start, style) in active {
         if start < output.len() {
             spans.push((start, output.len(), style));
         }
     }
-    for (start, end, style) in spans {
-        apply_tag(buffer, &output, start, end, &style);
-    }
+    (output, spans)
 }
 
 // Keep cells in the text buffer so search, selection, and copying still work.

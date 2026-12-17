@@ -1,7 +1,10 @@
 use carnet_echo::community_local::{
-    ChatEngine, Message, Ollama, Role, MAX_EXCHANGES, MAX_USER_BYTES, MODEL,
+    continue_answer, prepare_reply_with_limit, ChatEngine, ContextReply, Message, Ollama,
+    ReplyLimit, Role, SelectedOllama, MAX_USER_BYTES, MIN_CONTINUATION_BYTES, MODEL,
 };
-use carnet_echo::community_memory::{ThreadId, WorldStore};
+use carnet_echo::community_memory::{
+    ThreadId, WorldStore, MAX_ASSISTANT_BYTES, MAX_PAIRS_PER_THREAD,
+};
 use gtk::{glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
@@ -35,12 +38,19 @@ impl Session {
     }
 }
 
+#[derive(Debug)]
+enum Pending {
+    Send(String),
+    Continue(String),
+}
+
 struct Worker {
     request_id: u64,
     thread_id: ThreadId,
-    pending: Option<String>,
+    pending: Option<Pending>,
     cancel: Arc<AtomicBool>,
-    receiver: mpsc::Receiver<(u64, Result<String, String>)>,
+    compacting: Arc<AtomicBool>,
+    receiver: mpsc::Receiver<(u64, Result<ContextReply, String>)>,
     join: thread::JoinHandle<()>,
     _application_hold: gtk::gio::ApplicationHoldGuard,
 }
@@ -51,6 +61,8 @@ struct Widgets {
     transcript_scroll: gtk::ScrolledWindow,
     composer: gtk::TextView,
     send: gtk::Button,
+    continue_button: gtk::Button,
+    reply_limit: gtk::DropDown,
     cancel: gtk::Button,
     new_conversation: gtk::Button,
     conversations: gtk::ComboBoxText,
@@ -61,9 +73,12 @@ struct Widgets {
     blocked_list: gtk::Box,
     rebuilding: Cell<bool>,
     status: gtk::Label,
+    memory: gtk::MenuButton,
+    summary_text: gtk::Label,
     session: Rc<RefCell<Session>>,
     engine: Option<Arc<dyn ChatEngine>>,
-    models: gtk::ComboBoxText,
+    models: gtk::ListBox,
+    model_scroll: gtk::ScrolledWindow,
     refresh_models: gtk::Button,
     model_status: gtk::Label,
     #[cfg(test)]
@@ -102,23 +117,23 @@ fn build_window(
         .default_width(720)
         .default_height(700)
         .build();
-    let layout = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    let layout = gtk::Box::new(gtk::Orientation::Vertical, 6);
 
-    layout.set_margin_top(18);
-    layout.set_margin_bottom(18);
+    layout.set_margin_top(10);
+    layout.set_margin_bottom(10);
     layout.set_margin_start(18);
     layout.set_margin_end(18);
 
     let heading = gtk::Label::new(Some("Rook"));
     heading.set_xalign(0.0);
-    heading.set_hexpand(true);
     heading.add_css_class("title-2");
     let persona_hint = "Rook est une persona artificielle, pas une personne réelle. Il aime les petits rituels du quotidien, les échecs et les énigmes de logique.";
     heading.set_tooltip_text(Some(persona_hint));
     let details = gtk::MenuButton::builder()
-        .label("À propos de Rook")
-        .tooltip_text(persona_hint)
+        .icon_name("help-about-symbolic")
+        .tooltip_text("À propos de Rook")
         .build();
+    details.update_property(&[gtk::accessible::Property::Label("À propos de Rook")]);
     let profile = gtk::Label::new(Some(persona_hint));
     profile.set_wrap(true);
     profile.set_max_width_chars(38);
@@ -136,55 +151,138 @@ fn build_window(
     layout.append(&heading_bar);
 
     let disclosure = gtk::Label::new(Some(
-        "Persona artificielle · Échanges enregistrés sur cet appareil. Brouillons non enregistrés. Aucun accès à la Library. Seul Envoyer transmet vos messages à Ollama.",
+        "Persona artificielle · Échanges enregistrés sur cet appareil. Brouillons non enregistrés. Aucun accès à la Library. Seuls Envoyer et Continuer la réponse transmettent des messages à Ollama.",
     ));
     disclosure.set_wrap(true);
     disclosure.set_xalign(0.0);
     layout.append(&disclosure);
-    let model_bar = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    let models = gtk::ComboBoxText::new();
-    models.update_property(&[gtk::accessible::Property::Label("Modèle local")]);
-    models.append(Some(MODEL), MODEL);
-    models.set_active_id(Some(MODEL));
-    let refresh_models = gtk::Button::with_label("Actualiser les modèles");
-    model_bar.append(&gtk::Label::new(Some("Modèle local")));
-    model_bar.append(&models);
-    model_bar.append(&refresh_models);
+    let model_panel = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    model_panel.add_css_class("iw-model-panel");
+    model_panel.set_visible(false);
+    let models = gtk::ListBox::new();
+    models.set_selection_mode(gtk::SelectionMode::Single);
+    models.update_property(&[gtk::accessible::Property::Label("Modèles locaux")]);
+    let model_scroll = gtk::ScrolledWindow::builder()
+        .child(&models)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .overlay_scrolling(false)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .build();
+    model_scroll.add_css_class("iw-model-list");
+    model_panel.append(&model_scroll);
     let model_status = gtk::Label::new(Some(
         "La liste des modèles n’est consultée que sur demande.",
     ));
     model_status.set_xalign(0.0);
     model_status.set_wrap(true);
-    model_bar.append(&model_status);
+    model_status.connect_label_notify(|label| label.set_visible(!label.text().is_empty()));
+    model_panel.append(&model_status);
     let offline_note = gtk::Label::new(Some(
-        "Pour un usage hors ligne, désactivez le cloud dans Ollama. L’application ne contrôle pas les connexions du serveur.",
+        "Hors ligne : désactivez le cloud dans le serveur Ollama.",
     ));
     offline_note.set_wrap(true);
-    offline_note.set_max_width_chars(40);
     offline_note.set_xalign(0.0);
-    model_bar.append(&offline_note);
-    let model_popover = gtk::Popover::new();
-    model_popover.set_child(Some(&model_bar));
-    let model_menu = gtk::MenuButton::builder()
-        .label(format!("Modèle : {MODEL}"))
-        .popover(&model_popover)
-        .build();
-    models.connect_changed({
-        let weak = model_menu.downgrade();
-        move |models| {
-            if let Some(menu) = weak.upgrade() {
-                menu.set_label(
-                    &models
-                        .active_id()
-                        .map_or_else(|| "Choisir un modèle".into(), |id| format!("Modèle : {id}")),
-                );
+    model_panel.append(&offline_note);
+    let model_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    model_actions.set_halign(gtk::Align::End);
+    let refresh_models = gtk::Button::with_label("Actualiser les modèles");
+    let close_models = gtk::Button::with_label("Fermer");
+    model_actions.append(&refresh_models);
+    model_actions.append(&close_models);
+    model_panel.append(&model_actions);
+    layout.append(&model_panel);
+
+    let model_menu = gtk::ToggleButton::new();
+    model_menu.set_hexpand(true);
+    model_menu.set_halign(gtk::Align::End);
+    let model_label = gtk::Label::new(None);
+    model_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    model_label.set_max_width_chars(28);
+    model_menu.set_child(Some(&model_label));
+    heading_bar.append(&model_menu);
+    models.connect_row_selected({
+        let menu = model_menu.downgrade();
+        move |_, row| {
+            let title = row
+                .and_then(model_name)
+                .map_or_else(|| "Choisir un modèle".into(), |id| format!("Modèle : {id}"));
+            model_label.set_text(&title);
+            if let Some(menu) = menu.upgrade() {
+                menu.update_property(&[gtk::accessible::Property::Label(&title)]);
             }
         }
     });
-    heading_bar.append(&model_menu);
+    replace_models(&models, &[MODEL], Some(MODEL));
 
-    let settings = gtk::MenuButton::builder().label("Paramètres").build();
+    let transcript = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    transcript.add_css_class("iw-transcript");
+    transcript.update_property(&[gtk::accessible::Property::Label(
+        "Transcription de la conversation",
+    )]);
+    // The transcript takes the remaining height; the composer stays in the window.
+    let transcript_scroll = scroll(&transcript, 80);
+    model_menu.connect_toggled({
+        let close = close_models.downgrade();
+        let models = models.downgrade();
+        move |menu| {
+            let open = menu.is_active();
+            model_panel.set_visible(open);
+            if open {
+                let focused_selection = models
+                    .upgrade()
+                    .and_then(|list| list.selected_row())
+                    .is_some_and(|row| row.grab_focus());
+                if !focused_selection {
+                    if let Some(close) = close.upgrade() {
+                        close.grab_focus();
+                    }
+                }
+            } else {
+                menu.grab_focus();
+            }
+        }
+    });
+    close_models.connect_clicked({
+        let menu = model_menu.downgrade();
+        move |_| {
+            if let Some(menu) = menu.upgrade() {
+                menu.set_active(false);
+            }
+        }
+    });
+    let model_keys = gtk::EventControllerKey::new();
+    model_keys.connect_key_pressed(move |_, key, _, _| {
+        if key == gtk::gdk::Key::Escape && model_menu.is_active() {
+            model_menu.set_active(false);
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    layout.add_controller(model_keys);
+
+    let settings = gtk::MenuButton::builder()
+        .icon_name("emblem-system-symbolic")
+        .tooltip_text("Paramètres")
+        .build();
+    settings.update_property(&[gtk::accessible::Property::Label("Paramètres")]);
     let settings_panel = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    crate::text_zoom::install(&window, &layout, &settings_panel);
+    let limit_label = "Longueur maximale des réponses";
+    settings_panel.append(&gtk::Label::new(Some(limit_label)));
+    let reply_limit = gtk::DropDown::from_strings(&[
+        "Courte · 512 tokens",
+        "Normale · 1 024 tokens",
+        "Détaillée · 2 048 tokens",
+        "Étendue · 4 096 tokens",
+    ]);
+    reply_limit.set_selected(2);
+    reply_limit.update_property(&[gtk::accessible::Property::Label(limit_label)]);
+    reply_limit.set_tooltip_text(Some(
+        "Par génération. Une réponse plus longue laisse moins de place à l’historique.",
+    ));
+    settings_panel.append(&reply_limit);
+    settings_panel.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     settings_panel.append(&gtk::Label::new(Some("Personas bloquées")));
     let blocked_list = gtk::Box::new(gtk::Orientation::Vertical, 4);
     let blocked_scroll = scroll(&blocked_list, 100);
@@ -212,32 +310,40 @@ fn build_window(
     conversation_bar.append(&archive_action);
     layout.append(&conversation_bar);
     layout.append(&delete_conversation);
-    let transcript = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    transcript.add_css_class("iw-transcript");
-    transcript.update_property(&[gtk::accessible::Property::Label(
-        "Transcription de la conversation",
-    )]);
-    let transcript_scroll = scroll(&transcript, 250);
     transcript_scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
     layout.append(&transcript_scroll);
-    layout.append(&read_more_button(&transcript_scroll.vadjustment()));
 
     let composer_label = gtk::Label::new(Some("Votre message"));
     composer_label.set_xalign(0.0);
-    layout.append(&composer_label);
-    let context_hint = gtk::Label::new(Some(&format!(
-        "Ollama : {} échanges maximum par fil, avec une limite de taille. Aucun historique n’est tronqué.",
-        MAX_EXCHANGES
-    )));
-    context_hint.set_wrap(true);
-    context_hint.set_xalign(0.0);
-    layout.append(&context_hint);
+    composer_label.set_hexpand(true);
+    let composer_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    composer_bar.append(&composer_label);
+    let summary_text = gtk::Label::builder()
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .selectable(true)
+        .xalign(0.0)
+        .yalign(0.0)
+        .build();
+    let summary_scroll = gtk::ScrolledWindow::builder()
+        .min_content_width(330)
+        .min_content_height(220)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .child(&summary_text)
+        .build();
+    let memory = gtk::MenuButton::builder()
+        .label("Mémoire du fil")
+        .popover(&gtk::Popover::builder().child(&summary_scroll).build())
+        .build();
+    composer_bar.append(&memory);
+    composer_bar.append(&read_more_button(&transcript_scroll.vadjustment()));
+    layout.append(&composer_bar);
     let composer = gtk::TextView::new();
     composer.add_css_class("iw-conversation");
     composer.set_wrap_mode(gtk::WrapMode::WordChar);
     composer.set_accepts_tab(false);
     composer.update_property(&[gtk::accessible::Property::Label("Composer un message")]);
-    let composer_scroll = scroll(&composer, 110);
+    let composer_scroll = scroll(&composer, 80);
     composer_scroll.set_vexpand(false);
     layout.append(&composer_scroll);
     let enter_to_send = gtk::CheckButton::with_label("Envoyer avec Entrée");
@@ -274,6 +380,8 @@ fn build_window(
         transcript_scroll,
         composer: composer.clone(),
         send: send.clone(),
+        continue_button: gtk::Button::with_label("Continuer la réponse"),
+        reply_limit,
         cancel: cancel.clone(),
         new_conversation: new_conversation.clone(),
         conversations: conversations.clone(),
@@ -284,6 +392,8 @@ fn build_window(
         blocked_list,
         rebuilding: Cell::new(false),
         status,
+        memory,
+        summary_text,
         session: Rc::new(RefCell::new(Session {
             store,
             active_id: None,
@@ -294,6 +404,7 @@ fn build_window(
         })),
         engine,
         models,
+        model_scroll,
         refresh_models: refresh_models.clone(),
         model_status,
         #[cfg(test)]
@@ -306,6 +417,15 @@ fn build_window(
         move |_| {
             if let Some(widgets) = weak.upgrade() {
                 refresh_model_list(&widgets);
+            }
+        }
+    });
+    widgets.continue_button.set_halign(gtk::Align::Start);
+    widgets.continue_button.connect_clicked({
+        let weak = Rc::downgrade(&widgets);
+        move |_| {
+            if let Some(widgets) = weak.upgrade() {
+                begin_continuation(&widgets);
             }
         }
     });
@@ -510,6 +630,47 @@ fn sends_on_key(key: gtk::gdk::Key, modifiers: gtk::gdk::ModifierType, enabled: 
         )
 }
 
+fn model_name(row: &gtk::ListBoxRow) -> Option<glib::GString> {
+    Some(row.child()?.downcast::<gtk::Label>().ok()?.text())
+}
+
+fn selected_model(models: &gtk::ListBox) -> Option<glib::GString> {
+    model_name(&models.selected_row()?)
+}
+
+fn replace_models(models: &gtk::ListBox, names: &[impl AsRef<str>], selected: Option<&str>) {
+    while let Some(row) = models.first_child() {
+        models.remove(&row);
+    }
+    for name in names {
+        let name = name.as_ref();
+        let label = gtk::Label::new(Some(name));
+        label.set_xalign(0.0);
+        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        label.set_tooltip_text(Some(name));
+        let row = gtk::ListBoxRow::new();
+        row.set_child(Some(&label));
+        models.append(&row);
+        if selected == Some(name) {
+            models.select_row(Some(&row));
+        }
+    }
+}
+
+fn show_inventory(widgets: &Widgets, names: &[impl AsRef<str>], selected: Option<&str>) {
+    replace_models(&widgets.models, names, selected);
+    // Let GTK measure short lists at the user's font size instead of clipping rows.
+    let scroll = &widgets.model_scroll;
+    scroll.set_visible(!names.is_empty());
+    if names.len() <= 3 {
+        scroll.set_min_content_height(-1);
+        scroll.set_vscrollbar_policy(gtk::PolicyType::Never);
+    } else {
+        scroll.set_vscrollbar_policy(gtk::PolicyType::Automatic);
+        scroll.set_min_content_height(144);
+    }
+}
+
 fn refresh_model_list(widgets: &Rc<Widgets>) {
     if widgets.session.borrow().worker.is_some() || !widgets.refresh_models.is_sensitive() {
         return;
@@ -556,17 +717,11 @@ fn refresh_model_list(widgets: &Rc<Widgets>) {
         }
         match result {
             Ok(names) => {
-                let selected = widgets.models.active_id();
-                widgets.models.remove_all();
-                for name in &names {
-                    widgets.models.append(Some(name), name);
-                }
-                if let Some(name) = selected {
-                    widgets.models.set_active_id(Some(&name));
-                }
+                let selected = selected_model(&widgets.models);
+                show_inventory(&widgets, &names, selected.as_deref());
                 widgets.model_status.set_text(if names.is_empty() {
                     "Aucun modèle local GGUF trouvé. Installez un modèle dans Ollama puis actualisez."
-                } else if widgets.models.active_id().is_none() {
+                } else if selected_model(&widgets.models).is_none() {
                     "Choisissez un modèle local dans la liste."
                 } else { "" });
             }
@@ -595,6 +750,38 @@ fn begin_send(widgets: &Widgets) {
         ));
         return;
     }
+    start_generation(widgets, Pending::Send(text));
+}
+
+fn begin_continuation(widgets: &Widgets) {
+    let partial = {
+        let state = widgets.session.borrow();
+        let Some(thread) = state
+            .active_id
+            .and_then(|id| state.store.threads().get(&id))
+        else {
+            return;
+        };
+        let pairs = thread.history().len() / 2;
+        if state.worker.is_some()
+            || !can_send(&state)
+            || !thread.is_truncated(pairs)
+            || thread
+                .summary()
+                .is_some_and(|summary| summary.through >= pairs)
+        {
+            return;
+        }
+        let Some(answer) = thread.history().last() else {
+            return;
+        };
+        answer.content.clone()
+    };
+    save_draft(widgets);
+    start_generation(widgets, Pending::Continue(partial));
+}
+
+fn start_generation(widgets: &Widgets, pending: Pending) {
     let mut state = widgets.session.borrow_mut();
     if state.worker.is_some() {
         widgets
@@ -605,9 +792,9 @@ fn begin_send(widgets: &Widgets) {
     let Some(thread_id) = state.active_id.filter(|_| can_send(&state)) else {
         return;
     };
-    if state.history().len() / 2 >= MAX_EXCHANGES {
+    if matches!(pending, Pending::Send(_)) && state.history().len() / 2 >= MAX_PAIRS_PER_THREAD {
         widgets.status.set_text(&format!(
-            "Limite de {MAX_EXCHANGES} échanges atteinte. Commencez une nouvelle conversation."
+            "Limite de {MAX_PAIRS_PER_THREAD} échanges atteinte. Commencez une nouvelle conversation."
         ));
         return;
     }
@@ -617,31 +804,62 @@ fn begin_send(widgets: &Widgets) {
             .set_text("Attendez la fin de la recherche des modèles.");
         return;
     }
-    let Some(model) = widgets.models.active_id() else {
+    let Some(model) = selected_model(&widgets.models) else {
         widgets
             .status
             .set_text("Choisissez un modèle local avant d’envoyer.");
         return;
     };
-    let model = model.to_string();
     state.generation = state.generation.wrapping_add(1);
     let request_id = state.generation;
-    let mut history = state.history().to_vec();
-    history.push(Message {
-        role: Role::User,
-        content: text.clone(),
-    });
+    let previous = state.store.threads()[&thread_id].summary().cloned();
+    let limit = match widgets.reply_limit.selected() {
+        0 => ReplyLimit::Short,
+        1 => ReplyLimit::Normal,
+        3 => ReplyLimit::Extended,
+        _ => ReplyLimit::default(),
+    };
+    let continuing = matches!(pending, Pending::Continue(_));
+    let history = match &pending {
+        Pending::Send(text) => {
+            let mut messages = state.history().to_vec();
+            messages.push(Message {
+                role: Role::User,
+                content: text.clone(),
+            });
+            messages
+        }
+        Pending::Continue(_) => state.history()[state.history().len() - 2..].to_vec(),
+    };
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = cancel.clone();
+    let compacting = Arc::new(AtomicBool::new(false));
+    let worker_compacting = compacting.clone();
     let engine = widgets.engine.clone();
     let application_hold = widgets.app.hold();
     let (sender, receiver) = mpsc::channel();
     let spawn_result = thread::Builder::new()
         .name("carnet-echo-local-chat".into())
         .spawn(move || {
-            let result = match engine {
-                Some(engine) => engine.reply(&history, &worker_cancel),
-                None => Ollama::reply_with_model(&model, &history, &worker_cancel),
+            let local = SelectedOllama(&model);
+            let backend = engine.as_deref().unwrap_or(&local);
+            let result = if continuing {
+                continue_answer(
+                    backend,
+                    &history[0].content,
+                    &history[1].content,
+                    &worker_cancel,
+                    limit,
+                )
+            } else {
+                prepare_reply_with_limit(
+                    backend,
+                    &history,
+                    previous.as_ref(),
+                    &worker_cancel,
+                    limit,
+                    || worker_compacting.store(true, Ordering::Release),
+                )
             };
             let _ = sender.send((request_id, result));
         });
@@ -651,35 +869,53 @@ fn begin_send(widgets: &Widgets) {
             .set_text("Impossible de démarrer la requête locale. Votre texte est conservé.");
         return;
     };
-    state.drafts.remove(&thread_id);
+    if !continuing {
+        state.drafts.remove(&thread_id);
+    }
     state.worker = Some(Worker {
         request_id,
         thread_id,
-        pending: Some(text),
+        pending: Some(pending),
         cancel,
+        compacting,
         receiver,
         join,
         _application_hold: application_hold,
     });
     drop(state);
     widgets.refresh_models.set_sensitive(false);
-    render_view(widgets);
-    widgets.status.set_text("Rook prépare une réponse locale…");
+    if continuing {
+        update_controls(widgets, &widgets.session.borrow());
+        widgets.status.set_text("Rook prépare la suite…");
+    } else {
+        render_view(widgets);
+        widgets.status.set_text("Rook prépare une réponse locale…");
+    }
 }
 
 fn invalidate(state: &mut Session, preserve_draft: bool) {
     if let Some(worker) = state.worker.as_mut() {
         state.generation = state.generation.wrapping_add(1);
         worker.cancel.store(true, Ordering::Relaxed);
-        if let Some(text) = worker.pending.take().filter(|_| preserve_draft) {
+        if let Some(Pending::Send(text)) = worker.pending.take().filter(|_| preserve_draft) {
             state.drafts.insert(worker.thread_id, text);
         }
     }
 }
 
 fn cancel_request(widgets: &Widgets, message: &str) {
-    invalidate(&mut widgets.session.borrow_mut(), true);
-    render_view(widgets);
+    let mut state = widgets.session.borrow_mut();
+    let continuing = matches!(
+        state.worker.as_ref().and_then(|w| w.pending.as_ref()),
+        Some(Pending::Continue(_))
+    );
+    invalidate(&mut state, true);
+    if continuing {
+        update_controls(widgets, &state);
+    } else {
+        drop(state);
+        render_view(widgets);
+    }
     widgets.status.set_text(message);
 }
 
@@ -706,18 +942,34 @@ fn can_send(state: &Session) -> bool {
 }
 
 fn render_view(widgets: &Widgets) {
+    render_view_at(widgets, None);
+}
+
+fn render_view_at(widgets: &Widgets, reading_position: Option<f64>) {
     let state = widgets.session.borrow();
-    let pending = state.worker.as_ref().and_then(|worker| {
-        (Some(worker.thread_id) == state.active_id)
-            .then_some(worker.pending.as_deref())
-            .flatten()
-    });
+    let pending = state
+        .worker
+        .as_ref()
+        .and_then(|worker| match worker.pending.as_ref()? {
+            Pending::Send(text) if Some(worker.thread_id) == state.active_id => Some(text.as_str()),
+            _ => None,
+        });
     let draft = state.active_id.and_then(|id| state.drafts.get(&id));
     widgets
         .composer
         .buffer()
         .set_text(draft.map_or("", String::as_str));
-    render_transcript(widgets, state.history(), pending);
+    let summary = state
+        .active_id
+        .and_then(|id| state.store.threads().get(&id))
+        .and_then(|thread| thread.summary());
+    widgets.memory.popdown();
+    widgets.memory.set_visible(summary.is_some());
+    widgets.summary_text.set_text(&summary.map_or_else(String::new, |s| format!(
+        "{} échanges enregistrés · Échanges 1 à {} résumés.\nRésumé automatique, potentiellement inexact. L’historique original est conservé.\n\n{}",
+        state.history().len() / 2, s.through, s.text
+    )));
+    render_transcript(widgets, state.history(), pending, reading_position);
     update_controls(widgets, &state);
 }
 
@@ -727,6 +979,8 @@ fn update_controls(widgets: &Widgets, state: &Session) {
     let archived = widgets.archives.is_active();
     widgets.composer.set_editable(writable);
     widgets.send.set_sensitive(writable);
+    widgets.continue_button.set_sensitive(writable);
+    widgets.reply_limit.set_sensitive(idle);
     widgets.cancel.set_sensitive(
         !state.closed
             && state
@@ -1020,6 +1274,61 @@ fn confirm(
     dialog.present();
 }
 
+fn save_reply(
+    widgets: &Widgets,
+    state: &mut Session,
+    thread_id: ThreadId,
+    pending: Pending,
+    reply: ContextReply,
+) {
+    let summarized = reply.summary.as_ref().map_or(0, |summary| summary.through);
+    let text = match pending {
+        Pending::Continue(expected) => {
+            match state
+                .store
+                .continue_reply(thread_id, &expected, &reply.text, reply.truncated)
+            {
+                Ok(()) => widgets.status.set_text(if reply.truncated {
+                    "Réponse encore interrompue : limite de génération atteinte. Suite enregistrée."
+                } else {
+                    "Suite enregistrée dans la même réponse."
+                }),
+                Err(error) => save_error(widgets, &error),
+            }
+            return;
+        }
+        Pending::Send(text) => text,
+    };
+    if let Err(error) = state.store.commit_reply(
+        thread_id,
+        &text,
+        &reply.text,
+        reply.summary,
+        reply.truncated,
+    ) {
+        state.drafts.insert(thread_id, text);
+        save_error(widgets, &error);
+        return;
+    }
+    let status = if reply.omitted > 0 {
+        format!("Réponse enregistrée. Contexte partiel : {} échanges absents de la requête finale, {} récents et {} résumés. Historique conservé.", reply.omitted, reply.recent, summarized)
+    } else if summarized > 0 {
+        format!(
+            "Réponse enregistrée · Contexte : {} échanges résumés et {} récents.",
+            summarized, reply.recent
+        )
+    } else {
+        "Réponse locale enregistrée.".into()
+    };
+    if reply.truncated {
+        widgets.status.set_text(&format!(
+            "Réponse interrompue : limite de génération atteinte. {status}"
+        ));
+    } else {
+        widgets.status.set_text(&status);
+    }
+}
+
 fn poll_worker(widgets: &Widgets) -> glib::ControlFlow {
     let mut state = widgets.session.borrow_mut();
     let Some(worker) = state.worker.as_ref() else {
@@ -1029,6 +1338,11 @@ fn poll_worker(widgets: &Widgets) -> glib::ControlFlow {
             glib::ControlFlow::Continue
         };
     };
+    if worker.pending.is_some() && worker.compacting.swap(false, Ordering::AcqRel) {
+        widgets
+            .status
+            .set_text("Résumé des anciens échanges et préparation de la réponse locale…");
+    }
     if !worker.join.is_finished() {
         return glib::ControlFlow::Continue;
     }
@@ -1047,22 +1361,23 @@ fn poll_worker(widgets: &Widgets) -> glib::ControlFlow {
     }
     let current =
         worker.request_id == state.generation && Some(worker.thread_id) == state.active_id;
-    if let Some(text) = worker.pending.filter(|_| current) {
-        match result {
-            Ok(reply) => match state.store.commit_pair(worker.thread_id, &text, &reply) {
-                Ok(()) => widgets.status.set_text("Réponse locale enregistrée."),
-                Err(error) => {
-                    state.drafts.insert(worker.thread_id, text);
-                    save_error(widgets, &error);
-                }
-            },
-            Err(error) => {
+    if let Some(pending) = worker.pending.filter(|_| current) {
+        let reading_position = matches!(pending, Pending::Continue(_))
+            .then(|| widgets.transcript_scroll.vadjustment().value());
+        match (pending, result) {
+            (pending, Ok(reply)) => {
+                save_reply(widgets, &mut state, worker.thread_id, pending, reply)
+            }
+            (Pending::Continue(_), Err(error)) => widgets.status.set_text(&format!(
+                "Impossible de continuer : {error} La réponse initiale est conservée."
+            )),
+            (Pending::Send(text), Err(error)) => {
                 state.drafts.insert(worker.thread_id, text);
                 widgets.status.set_text(&format!("Impossible d’obtenir une réponse locale : {error} Votre texte est conservé ; corrigez le problème ou commencez une nouvelle conversation."));
             }
         }
         drop(state);
-        render_view(widgets);
+        render_view_at(widgets, reading_position);
     } else {
         update_controls(widgets, &state);
     }
@@ -1097,30 +1412,17 @@ fn message_card(role: &Role, content: &str, markdown: bool) -> gtk::Grid {
     heading.add_css_class("iw-speaker");
     card.append(&heading);
 
+    let body = gtk::Label::new(None);
+    body.set_selectable(true);
+    body.set_xalign(0.0);
+    body.set_wrap(true);
+    body.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     if markdown {
-        let body = gtk::TextView::new();
-        body.set_vexpand(false);
-        body.set_editable(false);
-        body.set_cursor_visible(false);
-        body.set_wrap_mode(gtk::WrapMode::WordChar);
-        body.set_accepts_tab(false);
-        body.update_property(&[gtk::accessible::Property::Label(name)]);
-        let buffer = body.buffer();
-        crate::markdown::render(&buffer, content);
-        // Unlike the Library, a chat card must stay within the conversation width.
-        if let Some(table) = buffer.tag_table().lookup("md-table") {
-            table.set_wrap_mode(gtk::WrapMode::WordChar);
-        }
-        card.append(&body);
+        crate::markdown::render_chat(&body, content);
     } else {
-        // Plain turns do not need a text editor's delayed layout and measurement.
-        let body = gtk::Label::new(Some(content));
-        body.set_selectable(true);
-        body.set_xalign(0.0);
-        body.set_wrap(true);
-        body.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        card.append(&body);
+        body.set_text(content);
     }
+    card.append(&body);
     row.attach(&card, column, 0, 4, 1);
     row.attach(
         &gtk::Box::new(gtk::Orientation::Horizontal, 0),
@@ -1132,16 +1434,53 @@ fn message_card(role: &Role, content: &str, markdown: bool) -> gtk::Grid {
     row
 }
 
-fn render_transcript(widgets: &Widgets, messages: &[Message], pending: Option<&str>) {
+fn render_transcript(
+    widgets: &Widgets,
+    messages: &[Message],
+    pending: Option<&str>,
+    reading_position: Option<f64>,
+) {
+    if let Some(parent) = widgets.continue_button.parent().and_downcast::<gtk::Box>() {
+        parent.remove(&widgets.continue_button);
+    }
     clear_transcript(&widgets.transcript);
+    let state = widgets.session.borrow();
+    let thread = state
+        .active_id
+        .and_then(|id| state.store.threads().get(&id));
     let mut anchor = None;
-    for message in messages {
+    for (index, message) in messages.iter().enumerate() {
         let row = message_card(
             &message.role,
             &message.content,
             message.role == Role::Assistant,
         );
         if message.role == Role::Assistant {
+            let pair = index / 2 + 1;
+            if let Some(thread) = thread.filter(|thread| thread.is_truncated(pair)) {
+                let card = row
+                    .child_at(0, 0)
+                    .and_downcast::<gtk::Box>()
+                    .expect("assistant card");
+                let full = MAX_ASSISTANT_BYTES.saturating_sub(message.content.len())
+                    < MIN_CONTINUATION_BYTES;
+                let notice = gtk::Label::new(Some(if full {
+                    "Réponse interrompue : espace insuffisant. Demandez la suite dans un nouveau message."
+                } else {
+                    "Réponse interrompue : limite de génération atteinte."
+                }));
+                notice.set_xalign(0.0);
+                notice.set_wrap(true);
+                card.append(&notice);
+                if !full
+                    && index + 1 == messages.len()
+                    && pending.is_none()
+                    && can_send(&state)
+                    && thread.summary().is_none_or(|s| s.through < pair)
+                {
+                    card.append(&widgets.continue_button);
+                }
+            }
             anchor = Some(row.downgrade());
         }
         widgets.transcript.append(&row);
@@ -1158,7 +1497,7 @@ fn render_transcript(widgets: &Widgets, messages: &[Message], pending: Option<&s
     }
     let Some(anchor) = anchor else { return };
     let adjustment = widgets.transcript_scroll.vadjustment().downgrade();
-    // A newly allocated TextView can reflow after its first frame, changing both
+    // A newly allocated card can reflow after its first frame, changing both
     // the anchor and the scroll range. Track both until layout has settled.
     let previous = std::cell::Cell::new(None);
     let stable = std::cell::Cell::new(0);
@@ -1174,7 +1513,7 @@ fn render_transcript(widgets: &Widgets, messages: &[Message], pending: Option<&s
                     adjustment.upper(),
                     adjustment.page_size(),
                 );
-                let target = geometry.0.clamp(
+                let target = reading_position.unwrap_or(geometry.0).clamp(
                     adjustment.lower(),
                     (geometry.1 - geometry.2).max(adjustment.lower()),
                 );
@@ -1271,13 +1610,8 @@ mod tests {
                 .unwrap()
                 .downcast::<gtk::Label>()
                 .unwrap();
-            let body = card.last_child().unwrap();
-            let text = if let Some(label) = body.downcast_ref::<gtk::Label>() {
-                label.text()
-            } else {
-                let buffer = body.downcast_ref::<gtk::TextView>().unwrap().buffer();
-                buffer.text(&buffer.start_iter(), &buffer.end_iter(), false)
-            };
+            let body = heading.next_sibling().unwrap();
+            let text = body.downcast::<gtk::Label>().unwrap().text();
             turns.push(format!("{}\n{text}", heading.text()));
             row = widget.next_sibling();
         }
@@ -1302,6 +1636,7 @@ mod tests {
                 },
             ],
             None,
+            None,
         );
         let first = widgets
             .transcript
@@ -1321,14 +1656,13 @@ mod tests {
         let text = transcript_text(&widgets.transcript);
         assert!(text.starts_with("Vous\n**Texte littéral**\n\nRook\nÉnigme"));
         assert!(!text.contains("**Énigme**"));
-        let view = rook
-            .last_child()
+        let view = rook.last_child().unwrap().downcast::<gtk::Label>().unwrap();
+        assert!(view
+            .attributes()
             .unwrap()
-            .downcast::<gtk::TextView>()
-            .unwrap();
-        let buffer = view.buffer();
-        let tag = buffer.tag_table().lookup("md-strong").unwrap();
-        assert!(buffer.start_iter().has_tag(&tag));
+            .iterator()
+            .get(gtk::pango::AttrType::Weight)
+            .is_some());
         let adjustment = widgets.transcript_scroll.vadjustment();
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         loop {
@@ -1495,6 +1829,317 @@ mod tests {
         app.register(None::<&gtk::gio::Cancellable>)
             .expect("application registration");
         app
+    }
+
+    fn find_widget<T: IsA<gtk::Widget> + Clone + 'static>(
+        root: &gtk::Widget,
+        matches: &impl Fn(&T) -> bool,
+    ) -> Option<T> {
+        if let Some(widget) = root.downcast_ref::<T>().filter(|widget| matches(widget)) {
+            return Some(widget.clone());
+        }
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            if let Some(found) = find_widget(&widget, matches) {
+                return Some(found);
+            }
+            child = widget.next_sibling();
+        }
+        None
+    }
+
+    fn last_reply(widgets: &Widgets) -> gtk::Label {
+        let row = widgets.transcript.last_child().unwrap();
+        let card = row.first_child().unwrap();
+        card.last_child().and_downcast::<gtk::Label>().unwrap()
+    }
+
+    fn zoom_keys(window: &gtk::Window) -> gtk::EventControllerKey {
+        let keys = window.observe_controllers();
+        (0..keys.n_items())
+            .find_map(|i| {
+                keys.item(i)
+                    .and_downcast::<gtk::EventControllerKey>()
+                    .filter(|c| c.propagation_phase() == gtk::PropagationPhase::Capture)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run individually with DISPLAY available"]
+    fn zoom_reflows_markdown_bubbles_and_keeps_composer_in_view() {
+        let app = test_app("org.carnetecho.LocalReflowTest");
+        crate::theme::install(&gtk::gdk::Display::default().unwrap());
+        let widgets = build_with_engine(&app, Arc::new(FakeEngine));
+        let window = app.windows()[0].clone();
+        let item = "1. **Un exemple**\nUne réponse suffisamment longue pour revenir à la ligne plusieurs fois lorsque la fenêtre change de largeur.\n";
+        let reply = format!(
+            "### Points importants\n\n{}7. **Dernier point**\n\n",
+            item.repeat(6)
+        );
+        widgets
+            .session
+            .borrow_mut()
+            .store
+            .commit_pair(1, "Question", &reply)
+            .unwrap();
+        render_view(&widgets);
+        let body = last_reply(&widgets);
+        let keys = zoom_keys(&window);
+        assert!(body.is_selectable());
+        for (width, steps) in [(720, 3i32), (860, -5), (720, 4), (720, 8)] {
+            window.set_default_size(width, 650);
+            let key = if steps > 0 {
+                gtk::gdk::Key::plus
+            } else {
+                gtk::gdk::Key::minus
+            };
+            for _ in 0..steps.abs() {
+                assert!(keys.emit_by_name::<bool>(
+                    "key-pressed",
+                    &[&key, &0u32, &gtk::gdk::ModifierType::CONTROL_MASK]
+                ));
+            }
+            let end = std::time::Instant::now() + Duration::from_millis(300);
+            while std::time::Instant::now() < end {
+                while glib::MainContext::default().iteration(false) {}
+                thread::sleep(Duration::from_millis(4));
+            }
+            assert!(body.text().ends_with("Dernier point"));
+            let gap = body.height() - body.layout().pixel_size().1;
+            assert!(
+                gap.abs() < 8,
+                "gap after final line: {gap}px at width {width}"
+            );
+            for widget in [
+                widgets.composer.upcast_ref::<gtk::Widget>(),
+                widgets.send.upcast_ref(),
+            ] {
+                let bounds = widget.compute_bounds(&window).unwrap();
+                assert!(
+                    bounds.height() > 0.0
+                        && bounds.y() >= 0.0
+                        && bounds.y() + bounds.height() <= window.height() as f32,
+                    "control outside window: {bounds:?}"
+                );
+            }
+            assert!(widgets.transcript_scroll.height() >= 80);
+            assert!(widgets
+                .send
+                .ancestor(gtk::ScrolledWindow::static_type())
+                .is_none());
+        }
+        close_and_release(&app, widgets);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run individually with DISPLAY available"]
+    fn text_zoom_updates_settings_and_composer_without_changing_the_draft() {
+        let app = test_app("org.carnetecho.LocalZoomTest");
+        crate::theme::install(&gtk::gdk::Display::default().unwrap());
+        let widgets = build_with_engine(&app, Arc::new(FakeEngine));
+        let window = app.windows()[0].clone();
+        let settings = find_widget(window.upcast_ref(), &|menu: &gtk::MenuButton| {
+            menu.tooltip_text().as_deref() == Some("Paramètres")
+        })
+        .unwrap();
+        let control = |hint: &str| {
+            find_widget(settings.upcast_ref(), &|button: &gtk::Button| {
+                button
+                    .tooltip_text()
+                    .is_some_and(|text| text.starts_with(hint))
+            })
+            .unwrap_or_else(|| panic!("missing setting: {hint}"))
+        };
+        let increase = control("Agrandir le texte");
+        let decrease = control("Réduire le texte");
+        let reset = control("Rétablir");
+        let percent = find_widget(settings.upcast_ref(), &|label: &gtk::Label| {
+            label.text() == "100 %"
+        })
+        .unwrap();
+        widgets
+            .session
+            .borrow_mut()
+            .store
+            .commit_pair(1, "Question", "**Réponse**")
+            .unwrap();
+        render_view(&widgets);
+        let reply = last_reply(&widgets);
+        let buffer = widgets.composer.buffer();
+        buffer.set_text("Brouillon");
+        let sizes = || {
+            // GTK recomputes inherited styles during the next frame.
+            let end = std::time::Instant::now() + Duration::from_millis(100);
+            while std::time::Instant::now() < end {
+                while glib::MainContext::default().iteration(false) {}
+                thread::sleep(Duration::from_millis(3));
+            }
+            [widgets.composer.pango_context(), reply.pango_context()]
+                .map(|context| context.font_description().unwrap().size())
+        };
+        let original = sizes();
+        let keys = zoom_keys(&window);
+        widgets.composer.grab_focus();
+        buffer.place_cursor(&buffer.iter_at_offset(3));
+        assert!(keys.emit_by_name::<bool>(
+            "key-pressed",
+            &[
+                &gtk::gdk::Key::plus,
+                &0u32,
+                &gtk::gdk::ModifierType::CONTROL_MASK
+            ]
+        ));
+        assert_eq!(percent.text(), "110 %");
+        assert!(sizes()
+            .iter()
+            .zip(original)
+            .all(|(size, base)| *size > base));
+        assert!(widgets.composer.has_focus());
+        assert_eq!(buffer.cursor_position(), 3);
+        settings.popup();
+        decrease.emit_clicked();
+        assert_eq!(sizes(), original);
+        increase.grab_focus();
+        for _ in 0..12 {
+            increase.emit_clicked();
+        }
+        assert_eq!(percent.text(), "200 %");
+        assert!(sizes()
+            .iter()
+            .zip(original)
+            .all(|(size, base)| *size > base));
+        assert!(!increase.is_sensitive());
+        assert!(decrease.has_focus());
+        assert!(window.measure(gtk::Orientation::Vertical, 720).0 < 1000);
+        reset.grab_focus();
+        reset.emit_clicked();
+        assert!(increase.has_focus());
+        decrease.grab_focus();
+        for _ in 0..15 {
+            decrease.emit_clicked();
+        }
+        assert_eq!(percent.text(), "70 %");
+        assert!(!decrease.is_sensitive());
+        assert!(increase.has_focus());
+        assert!(sizes()
+            .iter()
+            .zip(original)
+            .all(|(size, base)| *size < base));
+        reset.grab_focus();
+        reset.emit_clicked();
+        assert_eq!(sizes(), original);
+        assert_eq!(percent.text(), "100 %");
+        assert!(!reset.is_sensitive());
+        assert!(increase.has_focus());
+        settings.popdown();
+        assert_eq!(
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), false),
+            "Brouillon"
+        );
+        close_and_release(&app, widgets);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run individually with DISPLAY available"]
+    fn model_picker_shows_both_rows_and_reserves_a_scrollbar_for_long_lists() {
+        let app = test_app("org.carnetecho.LocalModelLayoutTest");
+        crate::theme::install(&gtk::gdk::Display::default().unwrap());
+        let widgets = build_with_engine(&app, Arc::new(FakeEngine));
+        let window = app.windows()[0].clone();
+        let opener = find_widget(window.upcast_ref(), &|button: &gtk::ToggleButton| {
+            button
+                .child()
+                .and_downcast::<gtk::Label>()
+                .is_some_and(|label| label.text().starts_with("Modèle : "))
+        })
+        .unwrap();
+        opener.emit_clicked();
+        let scroll = &widgets.model_scroll;
+        show_inventory(&widgets, &[MODEL, "second:14b"], Some(MODEL));
+        let height = |widget: &gtk::Widget| widget.measure(gtk::Orientation::Vertical, 440).0;
+        assert!(
+            height(scroll.upcast_ref()) >= height(widgets.models.upcast_ref()),
+            "both rows must fit even at minimum window height"
+        );
+        let many: Vec<_> = (0..20).map(|id| format!("model:{id}")).collect();
+        show_inventory(&widgets, &many, None);
+        assert!(height(scroll.upcast_ref()) < height(widgets.models.upcast_ref()));
+        assert_eq!(scroll.vscrollbar_policy(), gtk::PolicyType::Automatic);
+        assert!(!scroll.is_overlay_scrolling());
+        assert!(selected_model(&widgets.models).is_none());
+        show_inventory(&widgets, &[MODEL, "second:14b"], Some(MODEL));
+        assert_eq!(scroll.vscrollbar_policy(), gtk::PolicyType::Never);
+        assert!(height(scroll.upcast_ref()) >= height(widgets.models.upcast_ref()));
+        close_and_release(&app, widgets);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run individually with DISPLAY available"]
+    fn model_picker_can_close_without_choosing() {
+        let app = test_app("org.carnetecho.LocalModelPickerTest");
+        let widgets = build_with_engine(&app, Arc::new(FakeEngine));
+        let window = app.windows()[0].clone();
+        let close = find_widget(window.upcast_ref(), &|button: &gtk::Button| {
+            button.label().as_deref() == Some("Fermer")
+        })
+        .expect("model picker has an explicit Fermer action");
+        let opener = find_widget(window.upcast_ref(), &|button: &gtk::ToggleButton| {
+            button
+                .child()
+                .and_downcast::<gtk::Label>()
+                .is_some_and(|label| label.text().starts_with("Modèle : "))
+        })
+        .expect("model picker opener");
+        let label = opener.child().and_downcast::<gtk::Label>().unwrap();
+        let panel = close.parent().unwrap().parent().unwrap();
+        let controllers = panel.parent().unwrap().observe_controllers();
+        let keys = (0..controllers.n_items())
+            .find_map(|index| {
+                controllers
+                    .item(index)
+                    .and_downcast::<gtk::EventControllerKey>()
+            })
+            .expect("model picker Escape controller");
+        for model in [MODEL, "test-model:1b"] {
+            if model != MODEL {
+                replace_models(&widgets.models, &[MODEL, model], Some(MODEL));
+                assert_eq!(selected_model(&widgets.models).as_deref(), Some(MODEL));
+                opener.emit_clicked();
+                let row = widgets.models.row_at_index(1).unwrap();
+                widgets.models.select_row(Some(&row));
+                widgets.models.select_row(Some(&row));
+                assert!(panel.is_visible());
+                close.emit_clicked();
+            }
+            assert_eq!(label.text(), format!("Modèle : {model}"));
+            assert_eq!(opener.child().as_ref(), Some(label.upcast_ref()));
+            assert!(!panel.is_visible());
+            opener.emit_clicked();
+            assert!(panel.is_visible());
+            assert!(widgets.models.selected_row().unwrap().has_focus());
+            opener.emit_clicked();
+            assert!(!panel.is_visible());
+            opener.emit_clicked();
+            close.emit_clicked();
+            assert!(!panel.is_visible());
+            assert!(!opener.is_active());
+            assert!(opener.has_focus());
+            assert_eq!(selected_model(&widgets.models).as_deref(), Some(model));
+            opener.emit_clicked();
+            assert!(keys.emit_by_name::<bool>(
+                "key-pressed",
+                &[
+                    &gtk::gdk::Key::Escape,
+                    &0u32,
+                    &gtk::gdk::ModifierType::empty()
+                ],
+            ));
+            assert!(!panel.is_visible());
+            assert!(opener.has_focus());
+            assert_eq!(selected_model(&widgets.models).as_deref(), Some(model));
+        }
+        close_and_release(&app, widgets);
     }
 
     fn wait_for_worker(widgets: &Widgets) {
@@ -1703,7 +2348,9 @@ mod tests {
             assert_eq!(state.store.threads().len(), 2);
             let worker = state.worker.as_ref().unwrap();
             assert!(!worker.cancel.load(Ordering::Relaxed));
-            assert_eq!(worker.pending.as_deref(), Some("Message retardé"));
+            assert!(
+                matches!(&worker.pending, Some(Pending::Send(text)) if text == "Message retardé")
+            );
         }
         let dialog = prompt();
         dialog.response(gtk::ResponseType::Accept);
@@ -1972,6 +2619,181 @@ mod tests {
         );
     }
 
+    fn with_partial_reply(app: &gtk::Application, engine: Arc<dyn ChatEngine>) -> Rc<Widgets> {
+        let widgets = build_with_engine(app, engine);
+        widgets
+            .session
+            .borrow_mut()
+            .store
+            .commit_reply(1, "Question", "Début", None, true)
+            .unwrap();
+        render_view(&widgets);
+        assert!(widgets.continue_button.parent().is_some());
+        widgets.composer.buffer().set_text("Brouillon");
+        widgets
+    }
+
+    fn assert_retryable_with_draft(widgets: &Widgets) {
+        let state = widgets.session.borrow();
+        assert_eq!(state.history().len(), 2);
+        assert_eq!(state.history()[1].content, "Début");
+        assert!(state.store.threads()[&1].is_truncated(1));
+        assert!(widgets.continue_button.parent().is_some());
+        assert!(widgets.continue_button.is_sensitive());
+        assert!(widgets.composer.is_editable());
+        let draft = widgets.composer.buffer();
+        assert_eq!(
+            draft.text(&draft.start_iter(), &draft.end_iter(), false),
+            "Brouillon"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run individually with DISPLAY available"]
+    fn continuation_preserves_reading_position_in_long_reply() {
+        let app = test_app("org.carnetecho.ContinuationScrollTest");
+        let widgets = build_with_engine(&app, Arc::new(FakeEngine));
+        let partial = "Paragraphe.\n\n".repeat(100);
+        widgets
+            .session
+            .borrow_mut()
+            .store
+            .commit_reply(1, "Question", &partial, None, true)
+            .unwrap();
+        let settle = || {
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            while std::time::Instant::now() < deadline {
+                while glib::MainContext::default().iteration(false) {}
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        render_view(&widgets);
+        settle();
+        let adjustment = widgets.transcript_scroll.vadjustment();
+        let position = (adjustment.upper() - adjustment.page_size()) / 2.0;
+        assert!(position > 200.0);
+        adjustment.set_value(position);
+        widgets.continue_button.emit_clicked();
+        wait_for_worker(&widgets);
+        settle();
+        assert!(!widgets.session.borrow().store.threads()[&1].is_truncated(1));
+        assert!((adjustment.value() - position).abs() <= 2.0);
+        close_and_release(&app, widgets);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run individually with DISPLAY available"]
+    fn cancelled_continuation_keeps_partial_reply_and_draft() {
+        let app = test_app("org.carnetecho.CancelContinuationTest");
+        let widgets = with_partial_reply(&app, Arc::new(WaitForCancel));
+        widgets.continue_button.emit_clicked();
+        assert!(widgets.cancel.is_sensitive());
+        widgets.cancel.emit_clicked();
+        assert!(!widgets.continue_button.is_sensitive());
+        wait_for_worker(&widgets);
+        assert!(widgets.status.text().contains("annulée"));
+        assert_retryable_with_draft(&widgets);
+        close_and_release(&app, widgets);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run individually with DISPLAY available"]
+    fn failed_continuation_keeps_partial_reply_and_draft() {
+        let app = test_app("org.carnetecho.FailedContinuationTest");
+        let widgets = with_partial_reply(&app, Arc::new(FailsAfterOneExchange));
+        widgets.continue_button.emit_clicked();
+        wait_for_worker(&widgets);
+        assert!(widgets.status.text().contains("Impossible de continuer"));
+        assert_retryable_with_draft(&widgets);
+        close_and_release(&app, widgets);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run individually with DISPLAY available"]
+    fn new_turn_makes_older_partial_reply_ineligible_for_continuation() {
+        let app = test_app("org.carnetecho.NewTurnTest");
+        let widgets = with_partial_reply(&app, Arc::new(FakeEngine));
+        widgets.send.emit_clicked();
+        assert!(widgets.continue_button.parent().is_none());
+        wait_for_worker(&widgets);
+        assert!(widgets.continue_button.parent().is_none());
+        widgets.continue_button.emit_clicked();
+        let state = widgets.session.borrow();
+        assert!(state.worker.is_none());
+        assert!(state.store.threads()[&1].is_truncated(1));
+        assert_eq!(state.history().len(), 4);
+        assert_eq!(state.history()[3].content, "Réponse à Brouillon");
+        drop(state);
+        close_and_release(&app, widgets);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run individually with DISPLAY available"]
+    fn length_stop_continues_in_place_without_sending_the_draft() {
+        struct Limited;
+        impl ChatEngine for Limited {
+            fn reply(&self, _: &[Message], _: &AtomicBool) -> Result<String, String> {
+                unreachable!()
+            }
+            fn generate(
+                &self,
+                messages: &[Message],
+                _: &AtomicBool,
+                limit: ReplyLimit,
+            ) -> Result<carnet_echo::community_local::GeneratedReply, String> {
+                assert_eq!(messages[0].content, "Question");
+                assert!(messages.iter().all(|m| !m.content.contains("Brouillon")));
+                let (text, truncated, expected_limit) =
+                    match messages.get(1).map(|m| m.content.as_str()) {
+                        None => ("Voici :\n-", true, ReplyLimit::Detailed),
+                        Some("Voici :\n-") => ("une **suite**", true, ReplyLimit::Short),
+                        Some("Voici :\n- une **suite**") => (" finale", false, ReplyLimit::Short),
+                        other => panic!("unexpected partial reply: {other:?}"),
+                    };
+                assert_eq!(limit, expected_limit);
+                Ok(carnet_echo::community_local::GeneratedReply {
+                    text: text.into(),
+                    truncated,
+                })
+            }
+        }
+        let app = test_app("org.carnetecho.LocalContinuationTest");
+        let widgets = build_with_engine(&app, Arc::new(Limited));
+        let draft = widgets.composer.buffer();
+        draft.set_text("Question");
+        widgets.send.emit_clicked();
+        wait_for_worker(&widgets);
+        assert!(widgets.session.borrow().store.threads()[&1].is_truncated(1));
+        assert!(widgets.status.text().contains("interrompue"));
+        assert!(widgets.continue_button.parent().is_some());
+        widgets.reply_limit.set_selected(0);
+        draft.set_text("Brouillon");
+        widgets.continue_button.emit_clicked();
+        assert!(!widgets.reply_limit.is_sensitive());
+        wait_for_worker(&widgets);
+        assert!(widgets.status.text().contains("interrompue"));
+        assert!(widgets.session.borrow().store.threads()[&1].is_truncated(1));
+        assert!(widgets.continue_button.parent().is_some());
+        assert!(widgets.continue_button.is_sensitive());
+        widgets.continue_button.emit_clicked();
+        wait_for_worker(&widgets);
+        assert!(!widgets.status.text().contains("interrompue"));
+        let state = widgets.session.borrow();
+        assert_eq!(state.history().len(), 2);
+        assert_eq!(
+            state.history()[1].content,
+            "Voici :\n- une **suite** finale"
+        );
+        assert!(!state.store.threads()[&1].is_truncated(1));
+        assert!(widgets.continue_button.parent().is_none());
+        assert_eq!(
+            draft.text(&draft.start_iter(), &draft.end_iter(), false),
+            "Brouillon"
+        );
+        drop(state);
+        close_and_release(&app, widgets);
+    }
+
     #[test]
     #[ignore = "requires a GTK display; run individually with DISPLAY available"]
     fn failed_reply_preserves_prior_exchange_and_pending_draft() {
@@ -2012,10 +2834,59 @@ mod tests {
 
     #[test]
     #[ignore = "requires a GTK display; run individually with DISPLAY available"]
-    fn full_engine_context_keeps_all_exchanges_and_the_unsent_draft() {
+    fn long_thread_saves_and_displays_only_its_own_summary() {
+        let app = test_app("org.carnetecho.LocalSummaryTest");
+        let widgets = build_with_engine(&app, Arc::new(FakeEngine));
+        for i in 0..12 {
+            widgets
+                .session
+                .borrow_mut()
+                .store
+                .commit_pair(1, &format!("Question {i}"), &"réponse ".repeat(120))
+                .unwrap();
+        }
+        render_view(&widgets);
+        widgets.composer.buffer().set_text("Et ensuite ?");
+        widgets.send.emit_clicked();
+        wait_for_worker(&widgets);
+        let state = widgets.session.borrow();
+        assert_eq!(state.history().len(), 26);
+        let summary = state.store.threads()[&1]
+            .summary()
+            .expect("summary of earlier exchanges");
+        assert!(summary.through > 0 && summary.through < 12);
+        let text = summary.text.clone();
+        drop(state);
+        let window = app.windows()[0].clone();
+        let viewer = find_widget(window.upcast_ref(), &|button: &gtk::MenuButton| {
+            button
+                .label()
+                .is_some_and(|label| label.starts_with("Mémoire"))
+        })
+        .expect("thread memory viewer");
+        assert!(viewer.is_visible());
+        viewer.popup();
+        assert!(find_widget(viewer.upcast_ref(), &|label: &gtk::Label| label
+            .text()
+            .contains(&text))
+        .is_some());
+        viewer.popdown();
+        widgets.new_conversation.emit_clicked();
+        assert!(!viewer.is_visible());
+        assert!(find_widget(viewer.upcast_ref(), &|label: &gtk::Label| label
+            .text()
+            .contains(&text))
+        .is_none());
+        assert!(widgets.session.borrow().worker.is_none());
+        close_and_release(&app, widgets);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run individually with DISPLAY available"]
+    fn full_store_keeps_all_exchanges_and_the_unsent_draft() {
         let app = test_app("org.carnetecho.LocalFullContextTest");
         let widgets = build_with_engine(&app, Arc::new(FakeEngine));
-        for _ in 0..MAX_EXCHANGES {
+        for _ in 0..MAX_PAIRS_PER_THREAD {
             widgets
                 .session
                 .borrow_mut()
@@ -2029,7 +2900,10 @@ mod tests {
         buffer.set_text("Ne pas tronquer");
         widgets.send.emit_clicked();
         assert!(widgets.session.borrow().worker.is_none());
-        assert_eq!(widgets.session.borrow().history().len(), MAX_EXCHANGES * 2);
+        assert_eq!(
+            widgets.session.borrow().history().len(),
+            MAX_PAIRS_PER_THREAD * 2
+        );
         assert_eq!(transcript_text(&widgets.transcript), prior);
         assert_eq!(
             buffer.text(&buffer.start_iter(), &buffer.end_iter(), false),
@@ -2038,7 +2912,7 @@ mod tests {
         assert!(widgets
             .status
             .text()
-            .contains(&format!("{MAX_EXCHANGES} échanges")));
+            .contains(&format!("{MAX_PAIRS_PER_THREAD} échanges")));
         close_and_release(&app, widgets);
     }
 

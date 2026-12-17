@@ -154,6 +154,24 @@ class CommunityLocal(unittest.TestCase):
         self.assertEqual(snapshot.read_bytes(), corrupt)
         self.assertEqual({path.name for path in community.iterdir()}, {"world.lock", "world.json"})
 
+    def test_model_panel_toggles_and_closes_without_refresh_or_selection(self):
+        _, env = self.isolated_xdg()
+        model_name = "Modèle : qwen2.5:14b"
+        with self.launch(env) as ui:
+            ui.wait(lambda: ui.find("frame", WINDOW_TITLE))
+            ui.wait(lambda: ui.find(None, model_name))
+            self.assertIsNone(ui.find("push button", "Fermer"))
+            for via_opener in (True, False):
+                ui.click(model_name, role=None)
+                ui.wait(lambda: ui.find("push button", "Fermer"))
+                ui.wait(lambda: ui.find_label("La liste des modèles n’est consultée que sur demande."))
+                if via_opener:
+                    ui.click(model_name, role=None)
+                else:
+                    ui.click("Fermer")
+                ui.wait(lambda: ui.find("push button", "Fermer") is None)
+                self.assertIsNotNone(ui.find(None, model_name))
+
     def test_disclosure_controls_empty_send_and_durable_threads_without_drafts(self):
         directories, env = self.isolated_xdg()
         app_data = directories["data"] / "carnet-echo"
@@ -172,9 +190,10 @@ class CommunityLocal(unittest.TestCase):
                     disclosure = ui.text(window)
                     for phrase in ("Persona artificielle", "Brouillons non enregistrés",
                                    "Aucun accès à la Library",
-                                   "Seul Envoyer transmet vos messages à Ollama"):
+                                   "Seuls Envoyer et Continuer la réponse transmettent des messages à Ollama"):
                         self.assertIn(phrase, disclosure)
                     self.assertIsNotNone(ui.find(None, "À propos de Rook"))
+                    self.assertIsNotNone(ui.find(None, "Paramètres"))
 
                     transcript = ui.find(None, "Transcription de la conversation")
                     composer = ui.find("text", "Composer un message")
@@ -273,8 +292,8 @@ class CommunityLocal(unittest.TestCase):
         def wait(self, operation):
             return wait_for(operation, self.process, self.diagnostics)
 
-        def click(self, name):
-            button = self.find("push button", name)
+        def click(self, name, role="push button"):
+            button = self.find(role, name)
             self.assert_accessible(button, name)
             if not button.get_action_iface().do_action(0):
                 raise AssertionError(f"AT-SPI action failed for {name!r}")
