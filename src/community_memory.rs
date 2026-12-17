@@ -15,12 +15,30 @@ const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_THREADS: usize = 256;
 const MAX_BLOCKS: usize = 256;
 const MAX_PERSONA_BYTES: usize = 64;
-const MAX_ASSISTANT_BYTES: usize = 16 * 1024;
-// Stored history is not the engine's per-request context window.
-const MAX_PAIRS_PER_THREAD: usize = 256;
+/// Maximum UTF-8 bytes in a stored reply, including all continuations.
+pub const MAX_ASSISTANT_BYTES: usize = 16 * 1024;
+const MAX_SUMMARY_BYTES: usize = 3072;
+/// Stored history limit, independent of the engine's per-request context window.
+pub const MAX_PAIRS_PER_THREAD: usize = 256;
 
 /// Stable ID, never reused by this store, including after reset.
 pub type ThreadId = u64;
+
+/// A summary of a nonempty prefix of a thread's completed exchanges.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Summary {
+    /// Number of pairs covered, counting from the start of the thread.
+    pub through: usize,
+    /// Nonblank UTF-8 text of at most 3072 bytes, without NUL.
+    pub text: String,
+}
+
+impl Summary {
+    fn valid_for(&self, pairs: usize) -> bool {
+        (1..=pairs).contains(&self.through) && valid_turn(&self.text, MAX_SUMMARY_BYTES)
+    }
+}
 
 /// A saved thread with complete user–assistant exchanges only.
 #[derive(Clone, Deserialize, Serialize)]
@@ -29,6 +47,14 @@ pub struct Thread {
     persona_id: String,
     archived: bool,
     history: Vec<Message>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary: Option<Summary>,
+    #[serde(
+        default,
+        deserialize_with = "unique_set",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    truncated: BTreeSet<usize>,
 }
 
 impl Thread {
@@ -46,6 +72,16 @@ impl Thread {
     pub fn history(&self) -> &[Message] {
         &self.history
     }
+
+    /// Whether the assistant hit its length limit in this one-based pair.
+    pub fn is_truncated(&self, pair: usize) -> bool {
+        self.truncated.contains(&pair)
+    }
+
+    /// Saved summary of the history prefix, if any.
+    pub fn summary(&self) -> Option<&Summary> {
+        self.summary.as_ref()
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -55,7 +91,7 @@ struct Snapshot {
     next_id: ThreadId,
     #[serde(deserialize_with = "unique_threads")]
     threads: BTreeMap<ThreadId, Thread>,
-    #[serde(deserialize_with = "unique_blocks")]
+    #[serde(deserialize_with = "unique_set")]
     blocked: BTreeSet<String>,
 }
 
@@ -87,16 +123,16 @@ fn unique_threads<'de, D: serde::Deserializer<'de>>(
     deserializer.deserialize_map(Threads)
 }
 
-fn unique_blocks<'de, D: serde::Deserializer<'de>>(
+fn unique_set<'de, D: serde::Deserializer<'de>, T: Deserialize<'de> + Ord>(
     deserializer: D,
-) -> Result<BTreeSet<String>, D::Error> {
-    let mut blocked = BTreeSet::new();
-    for id in Vec::<String>::deserialize(deserializer)? {
-        if !blocked.insert(id) {
-            return Err(serde::de::Error::custom("duplicate blocked persona ID"));
+) -> Result<BTreeSet<T>, D::Error> {
+    let mut values = BTreeSet::new();
+    for value in Vec::<T>::deserialize(deserializer)? {
+        if !values.insert(value) {
+            return Err(serde::de::Error::custom("duplicate set entry"));
         }
     }
-    Ok(blocked)
+    Ok(values)
 }
 
 impl Snapshot {
@@ -140,6 +176,13 @@ impl Snapshot {
                     || !valid_persona(&thread.persona_id)
                     || thread.history.len() > MAX_PAIRS_PER_THREAD * 2
                     || thread.history.len() % 2 != 0
+                    || thread
+                        .truncated
+                        .iter()
+                        .any(|&pair| pair == 0 || pair > thread.history.len() / 2)
+                    || thread
+                        .summary()
+                        .is_some_and(|s| !s.valid_for(thread.history.len() / 2))
                     || thread.history.chunks_exact(2).any(|pair| {
                         pair[0].role != Role::User
                             || pair[1].role != Role::Assistant
@@ -300,6 +343,8 @@ impl WorldStore {
                 persona_id: persona_id.into(),
                 archived: false,
                 history: Vec::new(),
+                summary: None,
+                truncated: BTreeSet::new(),
             },
         );
         self.persist(next)?;
@@ -380,13 +425,31 @@ impl WorldStore {
     /// Commit both turns together; reject missing, archived or blocked threads.
     /// The caller must separately verify that this reply is still current.
     pub fn commit_pair(&mut self, id: ThreadId, user: &str, assistant: &str) -> io::Result<()> {
-        let thread = self.thread(id)?;
-        if thread.archived || self.state.blocked.contains(&thread.persona_id) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Community thread is read-only",
-            ));
-        }
+        self.commit_pair_with_summary(id, user, assistant, None)
+    }
+
+    /// Atomically append a pair and optionally replace the summary of prior pairs.
+    /// `None` keeps the previous summary. The caller must verify reply freshness.
+    pub fn commit_pair_with_summary(
+        &mut self,
+        id: ThreadId,
+        user: &str,
+        assistant: &str,
+        summary: Option<Summary>,
+    ) -> io::Result<()> {
+        self.commit_reply(id, user, assistant, summary, false)
+    }
+
+    /// Atomically append a pair, its length-limit marker and any updated prefix summary.
+    pub fn commit_reply(
+        &mut self,
+        id: ThreadId,
+        user: &str,
+        assistant: &str,
+        summary: Option<Summary>,
+        truncated: bool,
+    ) -> io::Result<()> {
+        let thread = self.writable_thread(id)?;
         if !valid_turn(user, MAX_USER_BYTES)
             || !valid_turn(assistant, MAX_ASSISTANT_BYTES)
             || thread.history.len() >= MAX_PAIRS_PER_THREAD * 2
@@ -395,21 +458,76 @@ impl WorldStore {
                 "invalid turn or thread history limit reached",
             ));
         }
+        if summary
+            .as_ref()
+            .is_some_and(|s| !s.valid_for(thread.history.len() / 2))
+        {
+            return Err(invalid_input("invalid thread summary or source range"));
+        }
         let mut next = self.state.clone();
-        let history = &mut next
-            .threads
-            .get_mut(&id)
-            .ok_or(io::ErrorKind::NotFound)?
-            .history;
-        history.push(Message {
+        let thread = next.threads.get_mut(&id).ok_or(io::ErrorKind::NotFound)?;
+        if let Some(summary) = summary {
+            thread.summary = Some(summary);
+        }
+        thread.history.push(Message {
             role: Role::User,
             content: user.into(),
         });
-        history.push(Message {
+        thread.history.push(Message {
             role: Role::Assistant,
             content: assistant.into(),
         });
+        if truncated {
+            thread.truncated.insert(thread.history.len() / 2);
+        }
         self.persist(next)
+    }
+
+    /// Atomically extend the latest marked, unsummarized reply if it still matches `expected`.
+    pub fn continue_reply(
+        &mut self,
+        id: ThreadId,
+        expected: &str,
+        combined: &str,
+        truncated: bool,
+    ) -> io::Result<()> {
+        let thread = self.writable_thread(id)?;
+        let pair = thread.history.len() / 2;
+        if !thread.is_truncated(pair)
+            || thread.summary().is_some_and(|s| s.through >= pair)
+            || thread
+                .history
+                .last()
+                .is_none_or(|reply| reply.content != expected)
+        {
+            return Err(invalid_input("latest reply cannot be continued"));
+        }
+        if combined.len() > MAX_ASSISTANT_BYTES
+            || !combined
+                .strip_prefix(expected)
+                .is_some_and(|suffix| valid_turn(suffix, MAX_ASSISTANT_BYTES))
+        {
+            return Err(invalid_input("invalid reply continuation"));
+        }
+        let mut next = self.state.clone();
+        let thread = next.threads.get_mut(&id).ok_or(io::ErrorKind::NotFound)?;
+        let reply = thread.history.last_mut().ok_or(io::ErrorKind::NotFound)?;
+        reply.content = combined.into();
+        if !truncated {
+            thread.truncated.remove(&pair);
+        }
+        self.persist(next)
+    }
+
+    fn writable_thread(&self, id: ThreadId) -> io::Result<&Thread> {
+        let thread = self.thread(id)?;
+        if thread.archived || self.state.blocked.contains(&thread.persona_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Community thread is read-only",
+            ));
+        }
+        Ok(thread)
     }
 
     fn thread(&self, id: ThreadId) -> io::Result<&Thread> {
@@ -586,6 +704,218 @@ mod tests {
         }
         drop(store);
         assert!(WorldStore::open(root.path()).is_ok());
+    }
+
+    fn summary(through: usize, text: &str) -> Summary {
+        Summary {
+            through,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn summary_survives_restart_and_is_removed_with_its_thread() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = WorldStore::open(root.path()).unwrap();
+        let first = store.create("rook").unwrap();
+        let second = store.create("rook").unwrap();
+        store.commit_pair(first, "one", "reply").unwrap();
+        drop(store);
+
+        let mut store = WorldStore::open(root.path()).unwrap();
+        assert_eq!(store.threads()[&first].summary(), None);
+        let original = summary(1, &"é".repeat(1536));
+        store
+            .commit_pair_with_summary(first, "two", "reply", Some(original.clone()))
+            .unwrap();
+        store.commit_pair(first, "three", "reply").unwrap();
+        store
+            .commit_pair_with_summary(first, "four", "reply", None)
+            .unwrap();
+        store.archive(first).unwrap();
+        drop(store);
+
+        let mut store = WorldStore::open(root.path()).unwrap();
+        assert_eq!(store.threads()[&first].summary(), Some(&original));
+        assert_eq!(store.threads()[&first].history().len(), 8);
+        assert_eq!(store.threads()[&second].summary(), None);
+        store.delete_archived(first).unwrap();
+        store.commit_pair(second, "one", "reply").unwrap();
+        store
+            .commit_pair_with_summary(second, "two", "reply", Some(summary(1, "old")))
+            .unwrap();
+        store
+            .commit_pair_with_summary(second, "three", "reply", Some(summary(2, "updated")))
+            .unwrap();
+        drop(store);
+
+        let mut store = WorldStore::open(root.path()).unwrap();
+        assert!(!store.threads().contains_key(&first));
+        assert_eq!(
+            store.threads()[&second].summary(),
+            Some(&summary(2, "updated"))
+        );
+        store.reset().unwrap();
+        drop(store);
+        assert!(WorldStore::open(root.path()).unwrap().threads().is_empty());
+    }
+
+    #[test]
+    fn invalid_summary_rejects_the_entire_pair() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = WorldStore::open(root.path()).unwrap();
+        let id = store.create("rook").unwrap();
+        store.commit_pair(id, "first", "reply").unwrap();
+        let path = root.path().join("community/world.json");
+        let before = fs::read(&path).unwrap();
+        for invalid in [
+            summary(0, "empty prefix"),
+            summary(2, "pending pair"),
+            summary(1, ""),
+            summary(1, "a\0b"),
+            summary(1, &"é".repeat(1537)),
+        ] {
+            let error = store
+                .commit_pair_with_summary(id, "next", "reply", Some(invalid))
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(store.threads()[&id].history().len(), 2);
+            assert_eq!(store.threads()[&id].summary(), None);
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn continuation_preserves_prior_markers_and_summary_across_restarts() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = WorldStore::open(root.path()).unwrap();
+        let id = store.create("rook").unwrap();
+        let saved = summary(1, "first pair");
+        store.commit_reply(id, "one", "a", None, true).unwrap();
+        store
+            .commit_reply(id, "two", "b", Some(saved.clone()), true)
+            .unwrap();
+        drop(store);
+
+        let mut store = WorldStore::open(root.path()).unwrap();
+        assert!(!store.threads()[&id].is_truncated(0));
+        assert!(store.threads()[&id].is_truncated(2));
+        assert!(store.continue_reply(id, "a", "abc", false).is_err());
+        store.continue_reply(id, "b", "bc", true).unwrap();
+        drop(store);
+
+        let mut store = WorldStore::open(root.path()).unwrap();
+        assert!(store.continue_reply(id, "b", "bcd", false).is_err());
+        store.continue_reply(id, "bc", "bcd", false).unwrap();
+        drop(store);
+
+        let mut store = WorldStore::open(root.path()).unwrap();
+        let thread = &store.threads()[&id];
+        assert!(thread.is_truncated(1));
+        assert!(!thread.is_truncated(2));
+        assert_eq!(thread.summary(), Some(&saved));
+        assert_eq!(thread.history().len(), 4);
+        assert_eq!(thread.history()[1].content, "a");
+        assert_eq!(thread.history()[2].content, "two");
+        assert_eq!(thread.history()[3].content, "bcd");
+        assert!(store.continue_reply(id, "bcd", "bcde", false).is_err());
+    }
+
+    #[test]
+    fn continuation_requires_a_writable_unsummarized_reply_and_nonblank_extension() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = WorldStore::open(root.path()).unwrap();
+        let id = store.create("rook").unwrap();
+        assert!(store.continue_reply(id, "", "x", false).is_err());
+        store.commit_reply(id, "one", "é", None, true).unwrap();
+        store.archive(id).unwrap();
+        assert!(store.continue_reply(id, "é", "é!", false).is_err());
+        store.restore(id).unwrap();
+        store.block("rook").unwrap();
+        assert!(store.continue_reply(id, "é", "é!", false).is_err());
+        store.unblock("rook").unwrap();
+        let path = root.path().join("community/world.json");
+        let before = fs::read(&path).unwrap();
+        let limit = "é".repeat(8192);
+        for combined in ["é", "é \n", "é\0", "other", &format!("{limit}!")] {
+            assert!(store.continue_reply(id, "é", combined, false).is_err());
+        }
+        assert_eq!(fs::read(&path).unwrap(), before);
+        store.continue_reply(id, "é", &limit, false).unwrap();
+        drop(store);
+
+        let mut snapshot: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        snapshot["threads"][id.to_string()]["summary"] = serde_json::json!(summary(1, "covered"));
+        fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        let mut store = WorldStore::open(root.path()).unwrap();
+        assert!(store.continue_reply(id, "é", "é!", false).is_err());
+    }
+
+    #[test]
+    fn legacy_snapshots_omit_markers_and_only_unique_completed_pairs_are_valid() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = WorldStore::open(root.path()).unwrap();
+        let id = store.create("rook").unwrap();
+        store.commit_pair(id, "first", "reply").unwrap();
+        drop(store);
+        let path = root.path().join("community/world.json");
+        let mut snapshot: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(snapshot["threads"][id.to_string()]
+            .get("truncated")
+            .is_none());
+        let mut legacy = WorldStore::open(root.path()).unwrap();
+        assert!(!legacy.threads()[&id].is_truncated(1));
+        assert!(legacy.continue_reply(id, "reply", "reply!", false).is_err());
+        drop(legacy);
+        for markers in [vec![1], vec![0], vec![2], vec![1, 1]] {
+            snapshot["threads"][id.to_string()]["truncated"] = serde_json::json!(markers);
+            let bytes = serde_json::to_vec(&snapshot).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            let result = WorldStore::open(root.path());
+            if markers == [1] {
+                drop(result.unwrap());
+            } else {
+                assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidData);
+            }
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn summary_snapshot_requires_a_valid_completed_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = WorldStore::open(root.path()).unwrap();
+        let id = store.create("rook").unwrap();
+        store.commit_pair(id, "first", "reply").unwrap();
+        store.commit_pair(id, "second", "reply").unwrap();
+        drop(store);
+        let path = root.path().join("community/world.json");
+        let mut snapshot: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let thread = &mut snapshot["threads"][id.to_string()];
+        assert!(thread.get("summary").is_none());
+        thread["summary"] = serde_json::json!({"through": 1, "text": "first pair"});
+        fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        drop(WorldStore::open(root.path()).unwrap());
+
+        for invalid in [
+            serde_json::json!({"through": 0, "text": "empty prefix"}),
+            serde_json::json!({"through": 3, "text": "future"}),
+            serde_json::json!({"through": 1, "text": ""}),
+            serde_json::json!({"through": 1, "text": "a\0b"}),
+            serde_json::json!({"through": 1, "text": "é".repeat(1537)}),
+            serde_json::json!({"through": 1, "text": "ok", "extra": true}),
+        ] {
+            snapshot["threads"][id.to_string()]["summary"] = invalid;
+            let bytes = serde_json::to_vec(&snapshot).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(
+                WorldStore::open(root.path()).err().unwrap().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
     }
 
     #[test]
@@ -942,11 +1272,23 @@ mod tests {
         let id = store.create("rook").unwrap();
         let dir = root.path().join("community");
         let path = dir.join("world.json");
+        store.commit_pair(id, "first", "reply").unwrap();
+        let original = summary(1, "original");
+        store
+            .commit_reply(id, "second", "reply", Some(original.clone()), true)
+            .unwrap();
         let before = fs::read(&path).unwrap();
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
-        assert!(store.commit_pair(id, "user", "reply").is_err());
-        assert!(store.threads()[&id].history().is_empty());
+        assert!(store
+            .commit_reply(id, "user", "reply", Some(summary(2, "replacement")), true)
+            .is_err());
+        assert!(!store.threads()[&id].is_truncated(3));
+        assert!(store.continue_reply(id, "reply", "reply!", false).is_err());
+        assert!(store.threads()[&id].is_truncated(2));
+        assert_eq!(store.threads()[&id].history()[3].content, "reply");
+        assert_eq!(store.threads()[&id].history().len(), 4);
+        assert_eq!(store.threads()[&id].summary(), Some(&original));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         fs::remove_dir(&path).unwrap();
         fs::write(&path, before).unwrap();
@@ -954,6 +1296,7 @@ mod tests {
         store.commit_pair(id, "user", "reply").unwrap();
         drop(store);
         let store = WorldStore::open(root.path()).unwrap();
-        assert_eq!(store.threads()[&id].history().len(), 2);
+        assert_eq!(store.threads()[&id].history().len(), 6);
+        assert_eq!(store.threads()[&id].summary(), Some(&original));
     }
 }
