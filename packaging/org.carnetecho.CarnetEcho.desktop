@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Inner World
+Comment=Chat locally with Rook using Ollama
+Comment[fr]=Discuter avec Rook en local via Ollama
+Exec=/usr/bin/carnet-echo --community-local
+Icon=org.carnetecho.CarnetEcho
+Terminal=false
+Categories=Utility;GTK;
+Keywords=Chat;Ollama;Carnet Echo;Notes;
+Actions=Library;
+
+[Desktop Action Library]
+Name=Open Library
+Name[fr]=Ouvrir la bibliothèque
+Exec=/usr/bin/carnet-echo
