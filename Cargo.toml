@@ -17,6 +17,8 @@ pulldown-cmark = { version = "0.12", default-features = false, optional = true }
 
 [features]
 default=["desktop"]
+# GTK 4.8 distinguishes surface pixels from wheel notches. Keep GTK 4.6 builds available.
+gtk48=["desktop", "gtk/v4_8"]
 desktop=["dep:gtk", "dep:pulldown-cmark", "dep:unicode-width"]
 
 [[bin]]

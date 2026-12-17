@@ -62,6 +62,7 @@ fn stylesheet(p: &Palette) -> String {
 }}
 .{s} button:disabled {{ opacity: 0.62; }}
 .{s} row:selected {{ background: {hover}; color: {text}; box-shadow: inset 3px 0 {accent}; }}
+.{s} .iw-model-panel {{ background: {surface}; border-color: {border}; }}
 .{s} scrollbar slider {{ background: {border}; }}
 .{s} button:focus-visible, .{s} entry:focus-visible, .{s} textview:focus-visible,
 .{s} checkbutton:focus-visible, .{s} row:focus-visible {{
@@ -74,23 +75,41 @@ fn stylesheet(p: &Palette) -> String {
 .{s} .iw-conversation, .{s} .iw-message {{ font-size: 1.08em; }}
 .{s} .iw-message {{ background: {surface}; color: {text}; border-color: {border}; }}
 .{s} .iw-outgoing {{ background: {hover}; border-color: {accent}; }}
-.{s} .iw-message textview, .{s} .iw-message textview text {{
-    background: transparent; color: inherit; border: 0; padding: 0;
-}}
+
 "#
     )
 }
 
 const CHAT_CSS: &str = "
+.iw-model-panel { padding: 10px 12px; border: 1px solid currentColor; border-radius: 9px; }
+.iw-model-list { border: 1px solid alpha(currentColor, 0.4); border-radius: 6px; }
+.iw-model-list row { min-height: 28px; padding: 6px 12px; }
+.iw-model-list row:selected { font-weight: bold; box-shadow: inset 4px 0 currentColor; }
+.iw-model-list row:focus-visible { outline-offset: -3px; }
+.iw-model-list scrollbar.vertical trough { min-width: 16px; background: alpha(currentColor, 0.12); }
+.iw-model-list scrollbar.vertical slider {
+    min-width: 12px; min-height: 32px; margin: 2px;
+    border-radius: 8px; background: alpha(currentColor, 0.72);
+}
 .iw-transcript { padding: 8px; }
 .iw-message { padding: 10px 12px; border: 1px solid currentColor; border-radius: 12px; }
 .iw-speaker { font-weight: bold; }
-.iw-message textview, .iw-message textview text { background: transparent; }
+
 ";
+
+fn application_css() -> String {
+    [
+        CHAT_CSS.into(),
+        crate::text_zoom::stylesheet(),
+        stylesheet(&DARK),
+        stylesheet(&CHERRY),
+    ]
+    .concat()
+}
 
 pub(crate) fn install(display: &gtk::gdk::Display) {
     let css = gtk::CssProvider::new();
-    css.load_from_data(&[CHAT_CSS.into(), stylesheet(&DARK), stylesheet(&CHERRY)].concat());
+    css.load_from_data(&application_css());
     gtk::style_context_add_provider_for_display(
         display,
         &css,
@@ -182,8 +201,7 @@ mod tests {
         provider.connect_parsing_error(move |_, _, error| {
             captured.borrow_mut().push(error.to_string())
         });
-        provider
-            .load_from_data(&[CHAT_CSS.into(), stylesheet(&DARK), stylesheet(&CHERRY)].concat());
+        provider.load_from_data(&application_css());
         assert!(errors.borrow().is_empty(), "{:?}", errors.borrow());
 
         fn find_chooser(widget: &gtk::Widget) -> Option<gtk::DropDown> {
