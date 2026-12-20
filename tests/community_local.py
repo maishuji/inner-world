@@ -154,6 +154,42 @@ class CommunityLocal(unittest.TestCase):
         self.assertEqual(snapshot.read_bytes(), corrupt)
         self.assertEqual({path.name for path in community.iterdir()}, {"world.lock", "world.json"})
 
+    def test_appearance_controls_are_only_in_settings(self):
+        _, env = self.isolated_xdg()
+        with self.launch(env) as ui:
+            window = ui.wait(lambda: ui.find("frame", WINDOW_TITLE))
+            ui.wait(lambda: ui.find_label("Aucune conversation active"))
+            for name in ("Thème de l’application", "Système", "Sombre", "Cerise"):
+                self.assertNotIn(name, ui.text(window))
+            # GtkMenuButton exposes both a wrapper and its actionable child.
+            menu = ui.wait(lambda: next((node for node in descendants(window)
+                                        if node.get_name() == "Paramètres"
+                                        and node.get_action_iface().get_n_actions()), None))
+            self.assertTrue(menu.get_action_iface().do_action(0))
+            ui.wait(lambda: ui.find("push button", "Apparence"))
+            ui.click("Apparence")
+            ui.wait(lambda: ui.find_label("Marges intérieures (px)"))
+            for label in ("Thème", "Couleur de vos bulles", "Gauche", "Droite",
+                          "Couleur des bulles de Rook", "Couleur des bulles de Kit",
+                          "Retrait de vos bulles (px)"):
+                self.assertIsNotNone(ui.find_label(label))
+            self.assertIsNotNone(ui.find(None, "Afficher les noms dans les bulles"))
+            ui.click("Rétablir les marges")
+            ui.click("Retour aux paramètres")
+            ui.wait(lambda: ui.find_label("Taille du texte"))
+            for appearance, via_gear in ((False, False), (True, False), (True, True)):
+                if appearance:
+                    ui.click("Apparence")
+                    ui.wait(lambda: ui.find_label("Marges intérieures (px)"))
+                self.assertIsNotNone(ui.find("push button", "Fermer"))
+                if via_gear:
+                    self.assertTrue(menu.get_action_iface().do_action(0))
+                else:
+                    ui.click("Fermer")
+                ui.wait(lambda: not ui.find("push button", "Fermer"))
+                self.assertTrue(menu.get_action_iface().do_action(0))
+                ui.wait(lambda: ui.find_label("Taille du texte"))
+
     def test_model_panel_toggles_and_closes_without_refresh_or_selection(self):
         _, env = self.isolated_xdg()
         model_name = "Modèle : qwen2.5:14b"

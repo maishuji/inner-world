@@ -1,3 +1,5 @@
+mod appearance;
+use appearance::Appearance;
 use carnet_echo::community_local::{
     continue_answer, prepare_reply_with_limit, ChatEngine, ContextReply, Message, Ollama, Persona,
     ReplyLimit, Role, SelectedOllama, MAX_USER_BYTES, MIN_CONTINUATION_BYTES, MODEL,
@@ -65,6 +67,7 @@ struct Widgets {
     app: gtk::Application,
     transcript: gtk::Box,
     transcript_scroll: gtk::ScrolledWindow,
+    appearance: Appearance,
     composer: gtk::TextView,
     send: gtk::Button,
     continue_button: gtk::Button,
@@ -297,9 +300,7 @@ fn build_window(
     let reset = gtk::Button::with_label("Réinitialiser le monde…");
     reset.add_css_class("destructive-action");
     settings_panel.append(&reset);
-    let settings_popover = gtk::Popover::new();
-    settings_popover.set_child(Some(&settings_panel));
-    settings.set_popover(Some(&settings_popover));
+    let settings_popover = appearance::settings_popover(&window, &settings);
     heading_bar.append(&settings);
 
     let conversation_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -316,6 +317,7 @@ fn build_window(
     layout.append(&conversation_bar);
     layout.append(&delete_conversation);
     transcript_scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
+    transcript_scroll.set_overlay_scrolling(false);
     layout.append(&transcript_scroll);
 
     let composer_label = gtk::Label::new(Some("Votre message"));
@@ -376,8 +378,10 @@ fn build_window(
     actions.append(&quit);
     layout.append(&actions);
     window.set_child(Some(&layout));
+    let appearance = Appearance::install(&window, &transcript, &settings_popover, &settings_panel);
 
     let widgets = Rc::new(Widgets {
+        appearance,
         app: app.clone(),
         transcript,
         transcript_scroll,
@@ -585,10 +589,10 @@ fn build_window(
         let widgets = widgets.clone();
         move || poll_worker(&widgets)
     });
+    Appearance::connect(&window, &widgets);
     refresh_threads(&widgets, None);
     refresh_blocked_list(&widgets);
     describe_thread(&widgets);
-    crate::theme::add_selector(&window);
     window.present();
     composer.grab_focus();
     widgets
@@ -1505,7 +1509,12 @@ fn clear_transcript(transcript: &gtk::Box) {
     }
 }
 
-fn message_card(role: &Role, content: &str, markdown: bool, persona: Option<Persona>) -> gtk::Grid {
+fn message_card(
+    role: &Role,
+    content: &str,
+    markdown: bool,
+    persona: Option<Persona>,
+) -> (gtk::Grid, gtk::Box) {
     let speaker = persona.map_or("Persona indisponible", Persona::name);
     let (name, class, column) = match role {
         Role::User => ("Vous", "iw-outgoing", 1),
@@ -1517,18 +1526,36 @@ fn message_card(role: &Role, content: &str, markdown: bool, persona: Option<Pers
         .valign(gtk::Align::Start)
         .vexpand(false)
         .build();
-    let card = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    card.set_valign(gtk::Align::Start);
-    card.set_vexpand(false);
+    let card = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(4)
+        .halign(if column == 0 {
+            gtk::Align::Start
+        } else {
+            gtk::Align::End
+        })
+        .valign(gtk::Align::Start)
+        .accessible_role(gtk::AccessibleRole::Group)
+        .build();
+    card.update_property(&[gtk::accessible::Property::Label(name)]);
+    match persona {
+        Some(persona) if column == 0 => card.add_css_class(&format!("iw-persona-{}", persona.id())),
+        None => card.add_css_class("iw-unknown"),
+        _ => {}
+    }
     card.add_css_class("iw-message");
     card.add_css_class(class);
-    let heading = gtk::Label::new(Some(name));
+    let heading = gtk::Label::builder()
+        .label(name)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
     heading.set_xalign(0.0);
     heading.add_css_class("iw-speaker");
     card.append(&heading);
 
     let body = gtk::Label::new(None);
     body.set_selectable(true);
+    body.set_max_width_chars(72);
     body.set_xalign(0.0);
     body.set_wrap(true);
     body.set_wrap_mode(gtk::pango::WrapMode::WordChar);
@@ -1546,7 +1573,7 @@ fn message_card(role: &Role, content: &str, markdown: bool, persona: Option<Pers
         1,
         1,
     );
-    row
+    (row, card)
 }
 
 fn render_transcript(
@@ -1566,7 +1593,7 @@ fn render_transcript(
     let persona = state.persona();
     let mut anchor = None;
     for (index, message) in messages.iter().enumerate() {
-        let row = message_card(
+        let (row, card) = message_card(
             &message.role,
             &message.content,
             message.role == Role::Assistant,
@@ -1575,10 +1602,6 @@ fn render_transcript(
         if message.role == Role::Assistant {
             let pair = index / 2 + 1;
             if let Some(thread) = thread.filter(|thread| thread.is_truncated(pair)) {
-                let card = row
-                    .child_at(0, 0)
-                    .and_downcast::<gtk::Box>()
-                    .expect("assistant card");
                 let full = MAX_ASSISTANT_BYTES.saturating_sub(message.content.len())
                     < MIN_CONTINUATION_BYTES;
                 let notice = gtk::Label::new(Some(if full {
@@ -1587,6 +1610,7 @@ fn render_transcript(
                     "Réponse interrompue : limite de génération atteinte."
                 }));
                 notice.set_xalign(0.0);
+                notice.set_max_width_chars(72);
                 notice.set_wrap(true);
                 card.append(&notice);
                 if !full
@@ -1598,22 +1622,35 @@ fn render_transcript(
                     card.append(&widgets.continue_button);
                 }
             }
-            anchor = Some(row.downgrade());
+            anchor = Some(row.upcast_ref::<gtk::Widget>().downgrade());
         }
+        widgets.appearance.apply(card.upcast_ref());
         widgets.transcript.append(&row);
     }
     if let Some(text) = pending {
-        let row = message_card(&Role::User, text, false, persona);
-        anchor = Some(row.downgrade());
-        widgets.transcript.append(&row);
-        widgets.transcript.append(&message_card(
-            &Role::Assistant,
-            "Prépare une réponse…",
-            false,
-            persona,
-        ));
+        for (role, content) in [
+            (Role::User, text),
+            (Role::Assistant, "Prépare une réponse…"),
+        ] {
+            let (row, card) = message_card(&role, content, false, persona);
+            if role == Role::User {
+                anchor = Some(row.upcast_ref::<gtk::Widget>().downgrade());
+            }
+            widgets.appearance.apply(card.upcast_ref());
+            widgets.transcript.append(&row);
+        }
     }
-    let Some(anchor) = anchor else { return };
+    if let Some(anchor) = anchor {
+        position_transcript(widgets, anchor, reading_position, 0.0);
+    }
+}
+
+fn position_transcript(
+    widgets: &Widgets,
+    anchor: glib::WeakRef<gtk::Widget>,
+    reading_position: Option<f64>,
+    offset: f64,
+) {
     let adjustment = widgets.transcript_scroll.vadjustment().downgrade();
     // A newly allocated card can reflow after its first frame, changing both
     // the anchor and the scroll range. Track both until layout has settled.
@@ -1631,7 +1668,7 @@ fn render_transcript(
                     adjustment.upper(),
                     adjustment.page_size(),
                 );
-                let target = reading_position.unwrap_or(geometry.0).clamp(
+                let target = reading_position.unwrap_or(geometry.0 + offset).clamp(
                     adjustment.lower(),
                     (geometry.1 - geometry.2).max(adjustment.lower()),
                 );
@@ -1669,6 +1706,195 @@ mod tests {
         assert!(!sends_on_key(Key::Return, Mod::CONTROL_MASK, true));
         assert!(!sends_on_key(Key::Return, Mod::empty(), false));
         assert!(!sends_on_key(Key::space, Mod::empty(), true));
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run individually with DISPLAY available"]
+    fn compact_bubbles_keep_authors_and_theme_controls_out_of_the_titlebar() {
+        let app = test_app("org.carnetecho.LocalAppearance");
+        crate::theme::install(&gtk::gdk::Display::default().unwrap());
+        let widgets = build_with_engine(&app, Arc::new(FakeEngine));
+        let window = app.windows()[0].clone();
+        widgets
+            .session
+            .borrow_mut()
+            .store
+            .commit_pair(1, "Oui.", "**Idée**")
+            .unwrap();
+        render_view(&widgets);
+        assert!(
+            window
+                .titlebar()
+                .is_none_or(|bar| find_widget(&bar, &|_: &gtk::DropDown| true).is_none()),
+            "the conversation titlebar must not show a theme name"
+        );
+        let speaker = find_widget(widgets.transcript.upcast_ref(), &|label: &gtk::Label| {
+            label.has_css_class("iw-speaker")
+        })
+        .unwrap();
+        assert_eq!(speaker.text(), "Vous");
+        assert_eq!(
+            speaker.is_visible(),
+            crate::theme::needs_visible_names(&widgets.transcript)
+        );
+        assert_eq!(widgets.heading.text(), "Rook");
+        let card = speaker.parent().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while card.width() == 0 {
+            assert!(std::time::Instant::now() < deadline);
+            while glib::MainContext::default().iteration(false) {}
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(card.width() < widgets.transcript.width() / 2);
+        assert_eq!(card.halign(), gtk::Align::End);
+        assert_eq!(card.accessible_role(), gtk::AccessibleRole::Group);
+        close_and_release(&app, widgets);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run individually with DISPLAY available"]
+    fn appearance_keeps_scrollbars_clear_and_colors_independent() {
+        let app = test_app("org.carnetecho.LocalAppearanceColors");
+        let widgets = build_with_engine(&app, Arc::new(WaitForCancel));
+        let window = app.windows()[0].clone();
+        let menu = find_widget(window.upcast_ref(), &|m: &gtk::MenuButton| {
+            m.tooltip_text().as_deref() == Some("Paramètres")
+        })
+        .unwrap();
+        menu.popup();
+        assert!(!widgets.transcript_scroll.is_overlay_scrolling());
+        let control = |label: &str| {
+            let caption =
+                find_widget(menu.upcast_ref(), &|l: &gtk::Label| l.text() == label).unwrap();
+            let scroll = caption
+                .ancestor(gtk::ScrolledWindow::static_type())
+                .and_downcast::<gtk::ScrolledWindow>()
+                .unwrap();
+            assert!(!scroll.is_overlay_scrolling());
+            caption.mnemonic_widget().unwrap()
+        };
+        let color = |label| control(label).downcast::<gtk::DropDown>().unwrap();
+        let rook = color("Couleur des bulles de Rook");
+        let kit = color("Couleur des bulles de Kit");
+        let offset = control("Retrait de vos bulles (px)")
+            .downcast::<gtk::SpinButton>()
+            .unwrap();
+        assert_eq!(offset.value_as_int(), 24);
+        rook.set_selected(2);
+        kit.set_selected(3);
+        for (persona, expected) in [
+            (Persona::Rook, "iw-vert"),
+            (Persona::Kit, "iw-violet"),
+            (Persona::Rook, "iw-vert"),
+        ] {
+            create_conversation(&widgets, persona);
+            let id = widgets.session.borrow().active_id.unwrap();
+            widgets
+                .session
+                .borrow_mut()
+                .store
+                .commit_reply(id, "Question", "Réponse", None, false)
+                .unwrap();
+            render_view(&widgets);
+            let row = widgets.transcript.first_child().unwrap();
+            let user = row.first_child().unwrap();
+            let reply = row.next_sibling().unwrap().first_child().unwrap();
+            assert!(reply.has_css_class(expected));
+            assert!(!user.has_css_class(expected));
+            offset.set_value(0.0);
+            assert_eq!(user.margin_end(), 0);
+            offset.set_value(64.0);
+            assert_eq!(user.margin_end(), 64);
+            assert_eq!(reply.margin_end(), 0);
+            assert_eq!(user.first_child().unwrap().margin_end(), 14);
+        }
+        rook.set_selected(0);
+        assert!(!widgets
+            .transcript
+            .last_child()
+            .unwrap()
+            .first_child()
+            .unwrap()
+            .has_css_class("iw-vert"));
+        assert_eq!(kit.selected(), 3);
+        menu.popdown();
+        close_and_release(&app, widgets);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run individually with DISPLAY available"]
+    fn bubble_settings_update_existing_and_pending_messages_in_place() {
+        let app = test_app("org.carnetecho.LocalAppearanceSettings");
+        crate::theme::install(&gtk::gdk::Display::default().unwrap());
+        let widgets = with_partial_reply(&app, Arc::new(WaitForCancel));
+        let window = app.windows()[0].clone();
+        let menu = find_widget(window.upcast_ref(), &|m: &gtk::MenuButton| {
+            m.tooltip_text().as_deref() == Some("Paramètres")
+        })
+        .unwrap();
+        let click = |name| {
+            find_widget(menu.upcast_ref(), &|b: &gtk::Button| {
+                b.label().as_deref() == Some(name)
+            })
+            .unwrap()
+            .emit_clicked()
+        };
+        menu.popup();
+        click("Apparence  →");
+        let toggle = find_widget(menu.upcast_ref(), &|c: &gtk::CheckButton| {
+            c.label().as_deref() == Some("Afficher les noms dans les bulles")
+        })
+        .unwrap();
+        assert!(!toggle.is_active());
+        let theme = find_widget(menu.upcast_ref(), &|d: &gtk::DropDown| {
+            d.model().unwrap().n_items() == 3
+        })
+        .unwrap();
+        theme.set_selected(1);
+        toggle.set_active(true);
+        let inset = |side| {
+            find_widget(menu.upcast_ref(), &|l: &gtk::Label| l.text() == side)
+                .unwrap()
+                .mnemonic_widget()
+                .and_downcast::<gtk::SpinButton>()
+                .unwrap()
+        };
+        let left = inset("Gauche");
+        let right = inset("Droite");
+        let margins = |widget: &gtk::Widget| (widget.margin_start(), widget.margin_end());
+        let action = widgets.continue_button.upcast_ref::<gtk::Widget>();
+        assert_eq!(margins(action), (14, 14));
+        let row = widgets.transcript.first_child().unwrap();
+        left.set_value(4.0);
+        right.set_value(40.0);
+        assert_eq!(margins(action), (4, 40));
+        assert_eq!(widgets.transcript.first_child().unwrap(), row);
+        let speaker = find_widget(&row, &|l: &gtk::Label| l.has_css_class("iw-speaker")).unwrap();
+        assert!(speaker.is_visible());
+        assert_eq!(margins(speaker.upcast_ref()), (4, 40));
+        assert_retryable_with_draft(&widgets);
+        widgets.send.emit_clicked();
+        let pending = last_reply(&widgets);
+        assert_eq!(margins(pending.upcast_ref()), (4, 40));
+        let request = widgets.session.borrow().worker.as_ref().unwrap().request_id;
+        left.set_value(40.0);
+        right.set_value(4.0);
+        assert_eq!(margins(pending.upcast_ref()), (40, 4));
+        click("Rétablir les marges");
+        assert_eq!(margins(pending.upcast_ref()), (14, 14));
+        assert!(toggle.is_active());
+        assert_eq!(theme.selected(), 1);
+        toggle.set_active(false);
+        assert_eq!(
+            widgets.session.borrow().worker.as_ref().unwrap().request_id,
+            request
+        );
+        click("←  Retour aux paramètres");
+        menu.popdown();
+        widgets.cancel.emit_clicked();
+        wait_for_worker(&widgets);
+        assert_retryable_with_draft(&widgets);
+        close_and_release(&app, widgets);
     }
 
     #[test]
