@@ -221,12 +221,12 @@ impl CodexTurn {
         })
     }
 
-    /// Exact stdin shown for approval before dispatch.
+    /// Exact application text supplied to the CLI on standard input.
     pub fn preview(&self) -> &str {
         &self.0
     }
 
-    /// Consume an approved prompt once. No API key, automatic retry or alternative model.
+    /// Dispatch one explicit turn without an API key, automatic retry or alternative model.
     pub fn send(self, cancel: &AtomicBool) -> Result<String, String> {
         if cancel.load(Ordering::Acquire) {
             return Err("Envoi annulé.".into());
