@@ -13,4 +13,4 @@ Status: implemented on the feature branch; independent desktop acceptance and ho
 
 Create two threads, archive one and block Rook. Restart and verify both histories and the block. Restore the archived thread; it remains read-only until unblock. Archive and permanently delete it; restart and verify only the other thread remains. Reset with a fake reply pending; neither the reply nor restart may restore deleted state. Library and demo data stay byte-identical. Also exercise a conflicting second launch, a failed write and an unreadable snapshot.
 
-Out of scope: sync, cross-thread memory, summaries, model changes, notifications, and Workshop. See [the storage decision](../adr/0005-community-memory.md).
+Out of scope for this storage slice: sync, cross-thread memory, summaries, model changes, notifications, and Workshop. See [the storage decision](../adr/0005-community-memory.md). [ADR 0007](../adr/0007-persona-model-selection.md) covers model selection separately: a provider change must not migrate or clear a thread, and local history is not permission to transmit it.

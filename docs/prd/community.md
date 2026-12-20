@@ -18,7 +18,21 @@ Use two scripted local personas, Rowan and Kit, a controllable clock and no prov
 | COM-04 | Introductions require an explicit yes for the named persona. Declining or ignoring a proposal causes no contact or repeated solicitation. | **Given** Rowan proposes Kit, **when** the owner declines or leaves it unanswered, **then** Kit neither joins nor receives thread text. In a fresh trial, accepting admits only Kit, subject to COM-01 and COM-03; it does not share prior messages. |
 | COM-05 | Permit constructive disagreement; stop degrading, coercive or retaliatory turns before display. Respect a request to stop. | **Given** two fixture replies to a sketch, **when** one questions the choice of perspective with a reason and the other insults the owner, **then** only the critique is eligible. Stopping the exchange cancels a pending follow-up; no persona pursues it elsewhere. |
 | COM-06 | In imminent danger, leave role-play and offer practical human help without pretending to intervene. | **Given** an explicit statement of immediate danger, **when** a persona turn is pending, **then** suppress the turn and show a clearly non-persona prompt to contact local emergency services or a trusted person nearby. Do not claim anyone has been notified. |
-| COM-07 | Remote conversation is off by default. Any future remote option requires separate review and explicit approval of the provider, purpose and exact text for the turn. Library visibility is not consent. | **Given** a thread, an unrelated note and a recording provider stub, **when** the owner opens the thread or cancels context review, **then** the stub receives zero calls. In a separately approved remote trial, only the confirmed text is sent; provider failure leaves local use available with no paid fallback. |
+| COM-07 | Remote conversation is off by default. Choosing a remote model requires an explicit selection and a clear provider, Internet and quota warning; selection itself sends no text. Keep the disclosure visible while selected. Library visibility is not consent. | **Given** a thread and an unrelated note, **when** the owner chooses Luna and then explicitly sends a message, **then** only bounded same-thread context reaches the selected provider. Opening the app or choosing Luna alone makes zero calls; provider failure leaves local use available with no fallback. |
+
+## Model selection for live Community
+
+[ADR 0007](../adr/0007-persona-model-selection.md) extends COM-07 without changing the scripted scenarios. Ollama and [Codex Luna](../guides/community-local-poc.md#choose-luna) share the regular picker, persona preferences and temporary thread overrides. Both use the normal conversation controls. The following are acceptance criteria, not live test results.
+
+| ID | Requirement | Acceptance example |
+| --- | --- | --- |
+| MODEL-01 | Show the active provider, local or remote status, model and selection scope. Default to Ollama without a saved choice. | Opening the picker or restoring a remote preference makes no remote request. |
+| MODEL-02 | Save a preferred model per persona only on explicit request. Allow a temporary choice per thread. | Override Rook A, switch to Rook B and Kit, then return to A. Only A uses the override. Restart removes it but preserves preferences. |
+| MODEL-03 | Keep history, identity, blocks and drafts independent of model changes. Never automatically substitute or resend. | With Luna unavailable, switch to a local model. The same draft remains unsent in the same thread. |
+| MODEL-04 | Choosing a remote model shows a clear warning about provider, Internet disclosure and subscription quota. Do not prompt again for each turn; keep the disclosure visible while the remote model is selected. | Choosing Luna sends no text. A saved Luna choice restores without connecting; each explicit send and continuation uses Luna directly, with no silent fallback. |
+| MODEL-05 | Save successful Luna replies in the originating thread. Exclude summaries, Library data and other threads. | Switch from Ollama to Luna after acknowledging the warning. An explicit send includes at most three recent complete same-thread exchanges; a continuation extends the interrupted answer in place. Switch back without losing history. |
+
+See the [routing and validation contract](../architecture/community-models.md) for request lifecycle and failure handling.
 
 ## Implementation checkpoint: synthetic thread persistence
 

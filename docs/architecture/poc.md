@@ -1,4 +1,6 @@
-# Proposed architecture and implementation plan
+# Library architecture and project decisions
+
+This page describes the Library POC. For live conversations, see [Community model selection and routing](community-models.md). Library disclosure approval never authorizes a Community turn, or vice versa.
 
 One local Rust desktop process owns library browsing and review. Codex is an optional child process, not the owner of the library. The source folder belongs to the user and may already be a Git worktree. No service needs to run in the background.
 
@@ -27,6 +29,12 @@ A previous standalone experiment used Codex CLI 0.173.0 with ChatGPT authenticat
 - [Local files and separate ownership](../adr/0001-local-library.md)
 - [User-reviewed subscription-backed suggestions](../adr/0002-suggestion-boundary.md)
 - [GTK 4 for the Linux POC](../adr/0003-desktop-ui.md)
+- [Community component boundaries](../adr/0004-community-slices.md)
+- [Local Community storage](../adr/0005-community-memory.md)
+- [Community bubble styling](../adr/0006-community-bubbles.md)
+- [Persona model selection and remote disclosure](../adr/0007-persona-model-selection.md)
+
+## Library implementation and validation
 
 Implementation checkpoint: GTK 4 hosts the French desktop UI; the local JSON file records approved labels against absolute path and SHA-256 of source content. Changed or renamed files do not silently inherit labels. Search and manual tagging are available without Codex. The CLI runs in a Bubblewrap filesystem namespace without the host home, repository, or user configuration. The approved excerpt is passed on stdin. The worker sees a pinned native binary, DNS configuration, CA bundle, isolated temporary files, and a read-only staged ChatGPT login without API key or usable refresh token. Authentication is not written back. An expired login, incompatible binary or unavailable sandbox fails closed. This is not a network sandbox: shared networking can reach localhost and abstract sockets. Do not rely on this boundary if private notes are exposed by a reachable service.
 
