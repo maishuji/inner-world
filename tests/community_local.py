@@ -190,9 +190,54 @@ class CommunityLocal(unittest.TestCase):
                 self.assertTrue(menu.get_action_iface().do_action(0))
                 ui.wait(lambda: ui.find_label("Taille du texte"))
 
+    def test_persona_model_preference_restores_without_touching_history(self):
+        directories, env = self.isolated_xdg()
+        community = directories["data"] / "carnet-echo" / "community"
+        prefs = community / "models.json"
+        for first in (True, False):
+            with self.launch(env) as ui:
+                ui.wait(lambda: ui.find("frame", WINDOW_TITLE))
+                if first:
+                    ui.wait(lambda: ui.find_label("Aucune conversation active"))
+                    ui.start_thread("Rook")
+                ui.wait(lambda: ui.find(None, "À propos de Rook"))
+                if first:
+                    snapshot = (community / "world.json").read_bytes()
+                    self.assertFalse(prefs.exists())
+                ui.click("Local · qwen2.5:14b", role=None)
+                save = "Définir comme modèle préféré de Rook"
+                ui.wait(lambda: ui.find("push button", save))
+                if first:
+                    ui.click(save)
+                ui.wait(lambda: ui.find_label("Ollama · Préféré"))
+                self.assertEqual(prefs.stat().st_mode & 0o777, 0o600)
+                self.assertEqual((community / "world.json").read_bytes(), snapshot)
+                ui.click("Fermer")
+                ui.click("Quitter Carnet Echo")
+                self.assertEqual(ui.process.wait(timeout=5), 0)
+
+    def test_codex_selection_shows_persistent_notice_without_per_turn_prompt(self):
+        directories, env = self.isolated_xdg()
+        community = directories["data"] / "carnet-echo" / "community"
+        community.mkdir(parents=True, mode=0o700)
+        with (community / "models.json").open("x") as prefs:
+            os.fchmod(prefs.fileno(), 0o600)
+            json.dump({"version": 1, "personas": {"kit": {"provider": "codexluna"}}}, prefs)
+        with self.launch(env) as ui:
+            ui.wait(lambda: ui.find_label("Aucune conversation active"))
+            ui.start_thread("Kit")
+            ui.wait(lambda: ui.find_label("Codex · Luna · Messages transmis à OpenAI via Internet"))
+            self.assertIsNone(ui.find("dialog", "Modèle distant : Codex · Luna"))
+            snapshot = (community / "world.json").read_bytes()
+            composer = ui.find("text", "Composer un message")
+            self.assertTrue(composer.get_editable_text_iface().set_text_contents(DRAFT))
+            self.assertIsNone(ui.find("dialog", "Vérifier l’envoi à OpenAI"))
+            self.assertEqual((community / "world.json").read_bytes(), snapshot)
+            self.assertEqual(ui.editable_text(composer), DRAFT)
+
     def test_model_panel_toggles_and_closes_without_refresh_or_selection(self):
         _, env = self.isolated_xdg()
-        model_name = "Modèle : qwen2.5:14b"
+        model_name = "Local · qwen2.5:14b"
         with self.launch(env) as ui:
             ui.wait(lambda: ui.find("frame", WINDOW_TITLE))
             ui.wait(lambda: ui.find(None, model_name))
@@ -226,7 +271,7 @@ class CommunityLocal(unittest.TestCase):
                     disclosure = ui.text(window)
                     for phrase in ("Persona artificielle", "Brouillons non enregistrés",
                                    "Aucun accès à la Library",
-                                   "Seuls Envoyer et Continuer la réponse transmettent des messages à Ollama"):
+                                   "Luna : envoi à OpenAI via Internet · quota ChatGPT"):
                         self.assertIn(phrase, disclosure)
                     if run == 0:
                         ui.wait(lambda: ui.find_label("Aucune conversation active"))
