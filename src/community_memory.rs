@@ -12,6 +12,19 @@ const VERSION: u32 = 1;
 const STAGING_PREFIX: &str = ".world-staging-";
 const STAGING_SUFFIX: &str = ".tmp";
 const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SETTINGS_BYTES: usize = 8192;
+
+pub(crate) enum SettingsFile {
+    Appearance,
+}
+
+impl SettingsFile {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Appearance => "appearance.json",
+        }
+    }
+}
 const MAX_THREADS: usize = 256;
 const MAX_BLOCKS: usize = 256;
 const MAX_PERSONA_BYTES: usize = 64;
@@ -537,6 +550,45 @@ impl WorldStore {
             .ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 
+    /// Read optional Community appearance data separately from the conversation snapshot.
+    pub fn read_appearance(&self) -> io::Result<Option<Vec<u8>>> {
+        self.read_settings(SettingsFile::Appearance)
+    }
+
+    pub(crate) fn read_settings(&self, file: SettingsFile) -> io::Result<Option<Vec<u8>>> {
+        let path = self.dir.join(file.name());
+        if !check_private_file(&path, self.owner)? {
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take(MAX_SETTINGS_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_SETTINGS_BYTES {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Some(bytes))
+    }
+
+    /// Atomically replace only the appearance sidecar under the Community writer lock.
+    pub fn write_appearance(&self, bytes: &[u8]) -> io::Result<()> {
+        self.write_settings(SettingsFile::Appearance, bytes)
+    }
+
+    pub(crate) fn write_settings(&self, file: SettingsFile, bytes: &[u8]) -> io::Result<()> {
+        if bytes.len() > MAX_SETTINGS_BYTES {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let path = self.dir.join(file.name());
+        check_private_file(&path, self.owner)?;
+        let mut temp = tempfile::NamedTempFile::new_in(&self.dir)?;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+        temp.write_all(bytes)?;
+        temp.persist(path).map_err(|error| error.error)?;
+        Ok(())
+    }
+
     fn persist(&mut self, next: Snapshot) -> io::Result<()> {
         let mut temp = tempfile::Builder::new()
             .prefix(STAGING_PREFIX)
@@ -638,6 +690,26 @@ impl<W: Write> Write for BoundedWriter<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appearance_is_private_bounded_and_rejects_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let store = WorldStore::open(root.path()).unwrap();
+        let path = root.path().join("community/appearance.json");
+        assert_eq!(store.read_appearance().unwrap(), None);
+        store.write_appearance(b"{}").unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        let oversized = vec![0; MAX_SETTINGS_BYTES + 1];
+        assert!(store.write_appearance(&oversized).is_err());
+        assert_eq!(store.read_appearance().unwrap().unwrap(), b"{}");
+        fs::write(&path, oversized).unwrap();
+        assert!(store.read_appearance().is_err());
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("world.lock", &path).unwrap();
+        assert!(store.read_appearance().is_err());
+        assert!(store.write_appearance(b"{}").is_err());
+        assert!(path.is_symlink());
+    }
 
     #[test]
     fn restart_preserves_history_archives_blocks_and_ids() {
