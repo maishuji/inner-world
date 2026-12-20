@@ -1753,6 +1753,103 @@ mod tests {
 
     #[test]
     #[ignore = "requires a GTK display; run individually with DISPLAY available"]
+    fn appearance_survives_reopening_without_changing_conversations() {
+        let app = test_app("org.carnetecho.AppearanceRestart");
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WorldStore::open(dir.path()).unwrap();
+        store.create(ROOK).unwrap();
+        drop(store);
+        let world = dir.path().join("community/world.json");
+        let before = std::fs::read(&world).unwrap();
+        let open = || {
+            build_window(
+                &app,
+                WorldStore::open(dir.path()).unwrap(),
+                Some(Arc::new(FakeEngine)),
+                None,
+            )
+        };
+        for first in [true, false] {
+            let widgets = open();
+            let window = app.windows()[0].clone();
+            let control = |label: &str| {
+                find_widget(window.upcast_ref(), &|l: &gtk::Label| l.text() == label)
+                    .unwrap()
+                    .mnemonic_widget()
+                    .unwrap()
+            };
+            for (label, value) in [
+                ("Thème", 1),
+                ("Couleur de vos bulles", 3),
+                ("Couleur des bulles de Rook", 2),
+                ("Couleur des bulles de Kit", 4),
+            ] {
+                let choice = control(label).downcast::<gtk::DropDown>().unwrap();
+                if first {
+                    choice.set_selected(value);
+                }
+                assert_eq!(choice.selected(), value, "{label}");
+            }
+            for (label, value) in [
+                ("Gauche", 9),
+                ("Droite", 21),
+                ("Retrait de vos bulles (px)", 32),
+            ] {
+                let spin = control(label).downcast::<gtk::SpinButton>().unwrap();
+                if first {
+                    spin.set_value(f64::from(value));
+                }
+                assert_eq!(spin.value_as_int(), value);
+            }
+            let names = find_widget(window.upcast_ref(), &|c: &gtk::CheckButton| {
+                c.label().as_deref() == Some("Afficher les noms dans les bulles")
+            })
+            .unwrap();
+            if first {
+                names.set_active(true);
+            }
+            assert!(names.is_active());
+            close_and_release(&app, widgets);
+            assert_eq!(std::fs::read(&world).unwrap(), before);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run individually with DISPLAY available"]
+    fn unreadable_appearance_does_not_block_chat_or_overwrite_preferences() {
+        let app = test_app("org.carnetecho.AppearanceInvalid");
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WorldStore::open(dir.path()).unwrap();
+        store.create(ROOK).unwrap();
+        store.write_appearance(b"{").unwrap();
+        let widgets = build_window(&app, store, Some(Arc::new(FakeEngine)), None);
+        let window = app.windows()[0].clone();
+        assert!(find_widget(window.upcast_ref(), &|label: &gtk::Label| {
+            label.text().contains("Préférences illisibles")
+        })
+        .is_some());
+        let names = find_widget(window.upcast_ref(), &|c: &gtk::CheckButton| {
+            c.label().as_deref() == Some("Afficher les noms dans les bulles")
+        })
+        .unwrap();
+        names.set_active(true);
+        widgets.composer.buffer().set_text("Brouillon");
+        assert!(widgets.send.is_sensitive());
+        assert_eq!(
+            widgets
+                .session
+                .borrow()
+                .store
+                .read_appearance()
+                .unwrap()
+                .unwrap(),
+            b"{"
+        );
+        close_and_release(&app, widgets);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run individually with DISPLAY available"]
     fn appearance_keeps_scrollbars_clear_and_colors_independent() {
         let app = test_app("org.carnetecho.LocalAppearanceColors");
         let widgets = build_with_engine(&app, Arc::new(WaitForCancel));
