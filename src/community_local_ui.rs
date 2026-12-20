@@ -1,4 +1,10 @@
+use carnet_echo::codex::CodexTurn;
 mod appearance;
+mod model_picker;
+
+use carnet_echo::community_local::routing::{Route, Routes};
+use model_picker::Picker;
+
 use appearance::Appearance;
 use carnet_echo::community_local::{
     continue_answer, prepare_reply_with_limit, ChatEngine, ContextReply, Message, Ollama, Persona,
@@ -26,6 +32,7 @@ const ROOK: &str = "rook";
 
 struct Session {
     store: WorldStore,
+    routes: Routes,
     active_id: Option<ThreadId>,
     drafts: BTreeMap<ThreadId, String>,
     worker: Option<Worker>,
@@ -89,6 +96,8 @@ struct Widgets {
     summary_text: gtk::Label,
     session: Rc<RefCell<Session>>,
     engine: Option<Arc<dyn ChatEngine>>,
+    selection_epoch: Cell<u64>,
+    picker: Picker,
     models: gtk::ListBox,
     model_scroll: gtk::ScrolledWindow,
     refresh_models: gtk::Button,
@@ -159,7 +168,7 @@ fn build_window(
     layout.append(&heading_bar);
 
     let disclosure = gtk::Label::new(Some(
-        "Persona artificielle · Échanges enregistrés sur cet appareil. Brouillons non enregistrés. Aucun accès à la Library. Seuls Envoyer et Continuer la réponse transmettent des messages à Ollama.",
+        "Persona artificielle · Échanges enregistrés sur cet appareil. Brouillons non enregistrés. Aucun accès à la Library. Ollama : traitement local. Luna : envoi à OpenAI via Internet · quota ChatGPT.",
     ));
     disclosure.set_wrap(true);
     disclosure.set_xalign(0.0);
@@ -169,7 +178,7 @@ fn build_window(
     model_panel.set_visible(false);
     let models = gtk::ListBox::new();
     models.set_selection_mode(gtk::SelectionMode::Single);
-    models.update_property(&[gtk::accessible::Property::Label("Modèles locaux")]);
+    models.update_property(&[gtk::accessible::Property::Label("Modèles de conversation")]);
     let model_scroll = gtk::ScrolledWindow::builder()
         .child(&models)
         .hscrollbar_policy(gtk::PolicyType::Never)
@@ -198,7 +207,15 @@ fn build_window(
     model_actions.append(&refresh_models);
     model_actions.append(&close_models);
     model_panel.append(&model_actions);
-    layout.append(&model_panel);
+    let model_view = gtk::ScrolledWindow::builder()
+        .child(&model_panel)
+        .visible(false)
+        .overlay_scrolling(false)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .max_content_height(360)
+        .build();
+    layout.append(&model_view);
 
     let model_menu = gtk::ToggleButton::new();
     model_menu.set_hexpand(true);
@@ -208,19 +225,9 @@ fn build_window(
     model_label.set_max_width_chars(28);
     model_menu.set_child(Some(&model_label));
     heading_bar.append(&model_menu);
-    models.connect_row_selected({
-        let menu = model_menu.downgrade();
-        move |_, row| {
-            let title = row
-                .and_then(model_name)
-                .map_or_else(|| "Choisir un modèle".into(), |id| format!("Modèle : {id}"));
-            model_label.set_text(&title);
-            if let Some(menu) = menu.upgrade() {
-                menu.update_property(&[gtk::accessible::Property::Label(&title)]);
-            }
-        }
-    });
-    replace_models(&models, &[MODEL], Some(MODEL));
+    let picker = Picker::new(&model_panel, &model_scroll, &model_menu, model_label);
+    let routes = Routes::load(&store);
+    replace_models(&models, &routes.initial_models(), Some(MODEL));
 
     let transcript = gtk::Box::new(gtk::Orientation::Vertical, 10);
     transcript.add_css_class("iw-transcript");
@@ -234,6 +241,7 @@ fn build_window(
         let models = models.downgrade();
         move |menu| {
             let open = menu.is_active();
+            model_view.set_visible(open);
             model_panel.set_visible(open);
             if open {
                 let focused_selection = models
@@ -406,6 +414,7 @@ fn build_window(
         summary_text,
         session: Rc::new(RefCell::new(Session {
             store,
+            routes,
             active_id: None,
             drafts: BTreeMap::new(),
             worker: None,
@@ -413,6 +422,8 @@ fn build_window(
             closed: false,
         })),
         engine,
+        selection_epoch: Cell::new(0),
+        picker,
         models,
         model_scroll,
         refresh_models: refresh_models.clone(),
@@ -422,6 +433,7 @@ fn build_window(
         #[cfg(test)]
         _test_dir: test_dir,
     });
+    Picker::connect(&widgets);
     refresh_models.connect_clicked({
         let weak = Rc::downgrade(&widgets);
         move |_| {
@@ -670,13 +682,22 @@ fn replace_models(models: &gtk::ListBox, names: &[impl AsRef<str>], selected: Op
             models.select_row(Some(&row));
         }
     }
+    let row = gtk::ListBoxRow::new();
+    row.add_css_class("iw-codex-luna");
+    let label = gtk::Label::new(Some(model_picker::LUNA));
+    label.set_xalign(0.0);
+    row.set_child(Some(&label));
+    models.append(&row);
 }
 
 fn show_inventory(widgets: &Widgets, names: &[impl AsRef<str>], selected: Option<&str>) {
+    widgets.picker.syncing.set(true);
     replace_models(&widgets.models, names, selected);
+    widgets.picker.syncing.set(false);
+    widgets.picker.sync(widgets, &widgets.session.borrow());
     // Let GTK measure short lists at the user's font size instead of clipping rows.
     let scroll = &widgets.model_scroll;
-    scroll.set_visible(!names.is_empty());
+    scroll.set_visible(true);
     if names.len() <= 3 {
         scroll.set_min_content_height(-1);
         scroll.set_vscrollbar_policy(gtk::PolicyType::Never);
@@ -735,9 +756,7 @@ fn refresh_model_list(widgets: &Rc<Widgets>) {
                 let selected = selected_model(&widgets.models);
                 show_inventory(&widgets, &names, selected.as_deref());
                 widgets.model_status.set_text(if names.is_empty() {
-                    "Aucun modèle local GGUF trouvé. Installez un modèle dans Ollama puis actualisez."
-                } else if selected_model(&widgets.models).is_none() {
-                    "Choisissez un modèle local dans la liste."
+                    "Aucun modèle local GGUF trouvé. Luna reste sélectionnable avec Internet et un abonnement compatible."
                 } else { "" });
             }
             Err(error) => widgets.model_status.set_text(&error),
@@ -747,7 +766,7 @@ fn refresh_model_list(widgets: &Rc<Widgets>) {
     });
 }
 
-fn begin_send(widgets: &Widgets) {
+fn begin_send(widgets: &Rc<Widgets>) {
     let buffer = widgets.composer.buffer();
     let text = buffer
         .text(&buffer.start_iter(), &buffer.end_iter(), false)
@@ -768,7 +787,7 @@ fn begin_send(widgets: &Widgets) {
     start_generation(widgets, Pending::Send(text));
 }
 
-fn begin_continuation(widgets: &Widgets) {
+fn begin_continuation(widgets: &Rc<Widgets>) {
     let partial = {
         let state = widgets.session.borrow();
         let Some(thread) = state
@@ -796,7 +815,7 @@ fn begin_continuation(widgets: &Widgets) {
     start_generation(widgets, Pending::Continue(partial));
 }
 
-fn start_generation(widgets: &Widgets, pending: Pending) {
+fn start_generation(widgets: &Rc<Widgets>, pending: Pending) {
     let mut state = widgets.session.borrow_mut();
     if state.worker.is_some() {
         widgets
@@ -822,12 +841,13 @@ fn start_generation(widgets: &Widgets, pending: Pending) {
             .set_text("Attendez la fin de la recherche des modèles.");
         return;
     }
-    let Some(model) = selected_model(&widgets.models) else {
+    let Some(route) = Picker::selected(widgets, &state) else {
         widgets
             .status
-            .set_text("Choisissez un modèle local avant d’envoyer.");
+            .set_text("Choisissez un modèle avant d’envoyer.");
         return;
     };
+
     state.generation = state.generation.wrapping_add(1);
     let request_id = state.generation;
     let previous = state.store.threads()[&thread_id].summary().cloned();
@@ -849,6 +869,23 @@ fn start_generation(widgets: &Widgets, pending: Pending) {
         }
         Pending::Continue(_) => state.history()[state.history().len() - 2..].to_vec(),
     };
+    let codex_turn = if matches!(route, Route::CodexLuna {}) {
+        let result = match &pending {
+            Pending::Send(text) => CodexTurn::new(persona, state.history(), text),
+            Pending::Continue(partial) => {
+                CodexTurn::continuation(persona, &history[0].content, partial)
+            }
+        };
+        match result {
+            Ok(turn) => Some(turn),
+            Err(error) => {
+                widgets.status.set_text(&error);
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = cancel.clone();
     let compacting = Arc::new(AtomicBool::new(false));
@@ -857,34 +894,54 @@ fn start_generation(widgets: &Widgets, pending: Pending) {
     let application_hold = widgets.app.hold();
     let (sender, receiver) = mpsc::channel();
     let spawn_result = thread::Builder::new()
-        .name("carnet-echo-local-chat".into())
+        .name("carnet-echo-chat".into())
         .spawn(move || {
-            let local = SelectedOllama::for_persona(&model, persona);
-            let backend = engine.as_deref().unwrap_or(&local);
-            let result = if continuing {
-                continue_answer(
-                    backend,
-                    &history[0].content,
-                    &history[1].content,
-                    &worker_cancel,
-                    limit,
-                )
-            } else {
-                prepare_reply_with_limit(
-                    backend,
-                    &history,
-                    previous.as_ref(),
-                    &worker_cancel,
-                    limit,
-                    || worker_compacting.store(true, Ordering::Release),
-                )
+            let result = match (route, codex_turn) {
+                (Route::CodexLuna {}, Some(turn)) => {
+                    let answer = match engine {
+                        Some(fake) => fake.reply(
+                            &[Message {
+                                role: Role::User,
+                                content: turn.preview().to_owned(),
+                            }],
+                            &worker_cancel,
+                        ),
+                        None => turn.send(&worker_cancel),
+                    };
+                    answer.and_then(|text| {
+                        CodexTurn::reply(text, continuing.then(|| history[1].content.as_str()))
+                    })
+                }
+                (Route::Ollama { model }, None) => {
+                    let local = SelectedOllama::for_persona(&model, persona);
+                    let backend = engine.as_deref().unwrap_or(&local);
+                    if continuing {
+                        continue_answer(
+                            backend,
+                            &history[0].content,
+                            &history[1].content,
+                            &worker_cancel,
+                            limit,
+                        )
+                    } else {
+                        prepare_reply_with_limit(
+                            backend,
+                            &history,
+                            previous.as_ref(),
+                            &worker_cancel,
+                            limit,
+                            || worker_compacting.store(true, Ordering::Release),
+                        )
+                    }
+                }
+                _ => Err("Choix du modèle modifié. Aucun envoi.".into()),
             };
             let _ = sender.send((request_id, result));
         });
     let Ok(join) = spawn_result else {
         widgets
             .status
-            .set_text("Impossible de démarrer la requête locale. Votre texte est conservé.");
+            .set_text("Impossible de démarrer la requête. Votre texte est conservé.");
         return;
     };
     if !continuing {
@@ -1010,6 +1067,9 @@ fn render_profile(widgets: &Widgets, state: &Session) {
 }
 
 fn render_view_at(widgets: &Widgets, reading_position: Option<f64>) {
+    widgets
+        .selection_epoch
+        .set(widgets.selection_epoch.get().wrapping_add(1));
     let state = widgets.session.borrow();
     render_profile(widgets, &state);
     let pending = state
@@ -1045,7 +1105,7 @@ fn update_controls(widgets: &Widgets, state: &Session) {
     widgets.composer.set_editable(writable);
     widgets.send.set_sensitive(writable);
     widgets.continue_button.set_sensitive(writable);
-    widgets.reply_limit.set_sensitive(idle);
+
     widgets.cancel.set_sensitive(
         !state.closed
             && state
@@ -1071,7 +1131,7 @@ fn update_controls(widgets: &Widgets, state: &Session) {
     widgets
         .delete_conversation
         .set_visible(archived && state.active_id.is_some());
-    widgets.models.set_sensitive(idle);
+    widgets.picker.sync(widgets, state);
 }
 
 fn save_draft(widgets: &Widgets) {
@@ -1137,6 +1197,9 @@ fn describe_thread(widgets: &Widgets) {
         Some(_) if widgets.archives.is_active() => "Conversation archivée, en lecture seule.",
         Some(_) if !can_send(&state) => {
             "Conversation en lecture seule. Consultez les personas bloquées dans Paramètres."
+        }
+        Some(_) if matches!(Picker::selected(widgets, &state), Some(Route::CodexLuna {})) => {
+            "Codex · Luna · Messages transmis à OpenAI via Internet ; quota ChatGPT utilisé à chaque envoi."
         }
         Some(_) => "Conversation locale. Aucun envoi automatique.",
     });
@@ -1291,8 +1354,12 @@ fn apply_action(widgets: &Rc<Widgets>, action: WorldAction) {
         match &action {
             WorldAction::Delete(id) => {
                 state.drafts.remove(id);
+                state.routes.inherit(*id);
             }
-            WorldAction::Reset => state.drafts.clear(),
+            WorldAction::Reset => {
+                state.drafts.clear();
+                state.routes.clear_overrides();
+            }
             _ => (),
         }
     }
@@ -1436,7 +1503,7 @@ fn save_reply(
             summarized, reply.recent
         )
     } else {
-        "Réponse locale enregistrée.".into()
+        "Réponse enregistrée.".into()
     };
     if reply.truncated {
         widgets.status.set_text(&format!(
@@ -1459,16 +1526,16 @@ fn poll_worker(widgets: &Widgets) -> glib::ControlFlow {
     if worker.pending.is_some() && worker.compacting.swap(false, Ordering::AcqRel) {
         widgets
             .status
-            .set_text("Résumé des anciens échanges et préparation de la réponse locale…");
+            .set_text("Résumé des anciens échanges et préparation de la réponse…");
     }
     if !worker.join.is_finished() {
         return glib::ControlFlow::Continue;
     }
     let result = match worker.receiver.try_recv() {
         Ok((id, result)) if id == worker.request_id => result,
-        Ok(_) => Err("Résultat local devenu obsolète.".into()),
+        Ok(_) => Err("Résultat devenu obsolète.".into()),
         Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
-        Err(mpsc::TryRecvError::Disconnected) => Err("La requête locale s’est interrompue.".into()),
+        Err(mpsc::TryRecvError::Disconnected) => Err("La requête s’est interrompue.".into()),
     };
     let Some(worker) = state.worker.take() else {
         return glib::ControlFlow::Continue;
@@ -1491,7 +1558,7 @@ fn poll_worker(widgets: &Widgets) -> glib::ControlFlow {
             )),
             (Pending::Send(text), Err(error)) => {
                 state.drafts.insert(worker.thread_id, text);
-                widgets.status.set_text(&format!("Impossible d’obtenir une réponse locale : {error} Votre texte est conservé ; corrigez le problème ou commencez une nouvelle conversation."));
+                widgets.status.set_text(&format!("Impossible d’obtenir une réponse : {error} Votre texte est conservé ; vérifiez la connexion ou choisissez un autre modèle."));
             }
         }
         drop(state);
@@ -2483,6 +2550,126 @@ mod tests {
 
     #[test]
     #[ignore = "requires a GTK display; run individually with DISPLAY available"]
+    fn luna_is_selectable_without_ollama_and_persists_per_persona() {
+        let app = test_app("org.carnetecho.LunaChoice");
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WorldStore::open(dir.path()).unwrap();
+        let rook = store.create("rook").unwrap();
+        let kit = store.create("kit").unwrap();
+        drop(store);
+        for first in [true, false] {
+            let w = build_window(
+                &app,
+                WorldStore::open(dir.path()).unwrap(),
+                Some(Arc::new(FakeEngine)),
+                None,
+            );
+            switch_conversation(&w, rook);
+            if first {
+                show_inventory(&w, &[] as &[&str], None);
+                let luna = w
+                    .models
+                    .row_at_index(0)
+                    .expect("Luna remains in an empty local inventory");
+                w.models.select_row(Some(&luna));
+                selection_warning(&app).response(gtk::ResponseType::Accept);
+                find_widget(
+                    w.model_scroll.parent().unwrap().upcast_ref(),
+                    &|button: &gtk::Button| {
+                        button.label().as_deref() == Some("Définir comme modèle préféré de Rook")
+                    },
+                )
+                .unwrap()
+                .emit_clicked();
+            }
+            assert_eq!(
+                selected_model(&w.models).as_deref(),
+                Some("Codex · Luna · Distant")
+            );
+            show_inventory(&w, &[MODEL, "gpt-6-luna"], None);
+            assert_eq!(
+                selected_model(&w.models).as_deref(),
+                Some("Codex · Luna · Distant")
+            );
+            switch_conversation(&w, kit);
+            assert_eq!(selected_model(&w.models).as_deref(), Some(MODEL));
+            assert!(w.session.borrow().worker.is_none());
+            close_and_release(&app, w);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run individually with DISPLAY available"]
+    fn model_choices_follow_threads_then_personas_across_restart() {
+        let app = test_app("org.carnetecho.ModelSelection");
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WorldStore::open(dir.path()).unwrap();
+        let a = store.create(ROOK).unwrap();
+        let b = store.create(ROOK).unwrap();
+        let kit = store.create("kit").unwrap();
+        drop(store);
+        let path = dir.path().join("community/world.json");
+        let before = std::fs::read(&path).unwrap();
+        let open = || {
+            build_window(
+                &app,
+                WorldStore::open(dir.path()).unwrap(),
+                Some(Arc::new(FakeEngine)),
+                None,
+            )
+        };
+        let w = open();
+        let other = "second:14b";
+        show_inventory(&w, &[MODEL, other], Some(MODEL));
+        w.composer.buffer().set_text("Brouillon privé");
+        let choose = |i| {
+            w.models
+                .select_row(Some(&w.models.row_at_index(i).unwrap()))
+        };
+        let click = |name| {
+            find_widget(
+                w.model_scroll.parent().unwrap().upcast_ref(),
+                &|button: &gtk::Button| button.label().as_deref() == Some(name),
+            )
+            .unwrap()
+            .emit_clicked()
+        };
+        choose(1);
+        switch_conversation(&w, b);
+        assert_eq!(selected_model(&w.models).as_deref(), Some(MODEL));
+        switch_conversation(&w, a);
+        assert_eq!(selected_model(&w.models).as_deref(), Some(other));
+        click("Définir comme modèle préféré de Rook");
+        switch_conversation(&w, b);
+        assert_eq!(selected_model(&w.models).as_deref(), Some(other));
+        choose(0);
+        switch_conversation(&w, kit);
+        assert_eq!(selected_model(&w.models).as_deref(), Some(MODEL));
+        switch_conversation(&w, a);
+        assert_eq!(selected_model(&w.models).as_deref(), Some(other));
+        let buffer = w.composer.buffer();
+        assert_eq!(
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), false),
+            "Brouillon privé"
+        );
+        choose(0);
+        click("Utiliser le modèle préféré");
+        assert_eq!(selected_model(&w.models).as_deref(), Some(other));
+        close_and_release(&app, w);
+        let w = open();
+        switch_conversation(&w, b);
+        assert_eq!(selected_model(&w.models).as_deref(), Some(other));
+        show_inventory(&w, &[MODEL], None);
+        assert!(selected_model(&w.models).is_none());
+        w.composer.buffer().set_text("Ne pas envoyer");
+        begin_send(&w);
+        assert!(w.session.borrow().worker.is_none());
+        assert_eq!(std::fs::read(path).unwrap(), before);
+        close_and_release(&app, w);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run individually with DISPLAY available"]
     fn model_picker_shows_both_rows_and_reserves_a_scrollbar_for_long_lists() {
         let app = test_app("org.carnetecho.LocalModelLayoutTest");
         crate::theme::install(&gtk::gdk::Display::default().unwrap());
@@ -2492,7 +2679,7 @@ mod tests {
             button
                 .child()
                 .and_downcast::<gtk::Label>()
-                .is_some_and(|label| label.text().starts_with("Modèle : "))
+                .is_some_and(|label| label.text().starts_with("Local · "))
         })
         .unwrap();
         opener.emit_clicked();
@@ -2517,11 +2704,109 @@ mod tests {
 
     #[test]
     #[ignore = "requires a GTK display; run individually with DISPLAY available"]
+    fn luna_warns_when_selected_then_sends_without_per_turn_confirmation() {
+        let app = test_app("org.carnetecho.CodexSelectionWarning");
+        let w = build_with_engine(&app, Arc::new(FakeEngine));
+        w.models.select_row(w.models.row_at_index(1).as_ref());
+        let dialog = selection_warning(&app);
+        assert!(dialog
+            .content_area()
+            .first_child()
+            .unwrap()
+            .downcast::<gtk::Label>()
+            .unwrap()
+            .text()
+            .contains("À chaque envoi"));
+        dialog.response(gtk::ResponseType::Accept);
+        drop(dialog);
+        assert!(matches!(
+            Picker::selected(&w, &w.session.borrow()),
+            Some(Route::CodexLuna {})
+        ));
+        w.composer.buffer().set_text("Question");
+        begin_send(&w);
+        assert!(w.session.borrow().worker.is_some());
+        wait_for_worker(&w);
+        assert_eq!(w.session.borrow().history().len(), 2);
+        assert!(w.session.borrow().history()[1].content.contains("Question"));
+        w.composer.buffer().set_text("Deuxième message");
+        begin_send(&w);
+        assert!(w.session.borrow().worker.is_some(), "{}", w.status.text());
+        wait_for_worker(&w);
+        let state = w.session.borrow();
+        assert_eq!(state.history().len(), 4);
+        let reply = &state.history()[3].content;
+        assert_eq!(reply.matches("Utilisateur : Question").count(), 1);
+        assert_eq!(reply.matches("Deuxième message").count(), 1);
+        drop(state);
+        assert!(app
+            .windows()
+            .iter()
+            .all(|window| !window.is::<gtk::Dialog>()));
+        close_and_release(&app, w);
+    }
+    fn selection_warning(app: &gtk::Application) -> gtk::Dialog {
+        app.windows()
+            .into_iter()
+            .find_map(|w| w.downcast::<gtk::Dialog>().ok())
+            .unwrap()
+    }
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn cancelling_luna_selection_keeps_the_local_route() {
+        let app = test_app("org.carnetecho.LunaSelectionCancel");
+        let w = build_with_engine(&app, Arc::new(FakeEngine));
+        w.models.select_row(w.models.row_at_index(1).as_ref());
+        let dialog = selection_warning(&app);
+        dialog.response(gtk::ResponseType::Cancel);
+        dialog.response(gtk::ResponseType::Accept);
+        drop(dialog);
+        assert_eq!(
+            Picker::selected(&w, &w.session.borrow()),
+            Some(Route::Ollama {
+                model: MODEL.into()
+            })
+        );
+        assert_eq!(selected_model(&w.models).as_deref(), Some(MODEL));
+        close_and_release(&app, w);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn luna_continuation_sends_without_per_turn_confirmation_and_keeps_draft() {
+        struct Tail;
+        impl ChatEngine for Tail {
+            fn reply(&self, h: &[Message], _: &AtomicBool) -> Result<String, String> {
+                assert_eq!(h.len(), 1);
+                assert!(h[0].content.contains("Question initiale : Question"));
+                assert!(!h[0].content.contains("Privé"));
+                Ok(" puis la fin.".into())
+            }
+        }
+        let app = test_app("org.carnetecho.LunaContinuation");
+        let w = with_partial_reply(&app, Arc::new(Tail));
+        let b = w.composer.buffer();
+        b.set_text("Privé");
+        w.models.select_row(w.models.row_at_index(1).as_ref());
+        selection_warning(&app).response(gtk::ResponseType::Accept);
+        w.continue_button.emit_clicked();
+        wait_for_worker(&w);
+        assert_eq!(w.session.borrow().history().len(), 2);
+        assert_eq!(
+            w.session.borrow().history()[1].content,
+            "Début puis la fin."
+        );
+        assert_eq!(b.text(&b.start_iter(), &b.end_iter(), false), "Privé");
+        close_and_release(&app, w);
+    }
+    #[test]
+    #[ignore = "requires a GTK display"]
     fn model_picker_can_close_without_choosing() {
         let app = test_app("org.carnetecho.LocalModelPickerTest");
         let widgets = build_with_engine(&app, Arc::new(FakeEngine));
         let window = app.windows()[0].clone();
-        let close = find_widget(window.upcast_ref(), &|button: &gtk::Button| {
+        let panel = widgets.model_scroll.parent().unwrap();
+        let close = find_widget(&panel, &|button: &gtk::Button| {
             button.label().as_deref() == Some("Fermer")
         })
         .expect("model picker has an explicit Fermer action");
@@ -2529,12 +2814,16 @@ mod tests {
             button
                 .child()
                 .and_downcast::<gtk::Label>()
-                .is_some_and(|label| label.text().starts_with("Modèle : "))
+                .is_some_and(|label| label.text().starts_with("Local · "))
         })
         .expect("model picker opener");
         let label = opener.child().and_downcast::<gtk::Label>().unwrap();
-        let panel = close.parent().unwrap().parent().unwrap();
-        let controllers = panel.parent().unwrap().observe_controllers();
+        let controllers = panel
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .unwrap()
+            .parent()
+            .unwrap()
+            .observe_controllers();
         let keys = (0..controllers.n_items())
             .find_map(|index| {
                 controllers
@@ -2553,7 +2842,7 @@ mod tests {
                 assert!(panel.is_visible());
                 close.emit_clicked();
             }
-            assert_eq!(label.text(), format!("Modèle : {model}"));
+            assert_eq!(label.text(), format!("Local · {model}"));
             assert_eq!(opener.child().as_ref(), Some(label.upcast_ref()));
             assert!(!panel.is_visible());
             opener.emit_clicked();
