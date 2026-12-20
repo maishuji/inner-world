@@ -23,7 +23,7 @@ from gi.repository import Atspi, GLib  # noqa: E402
 
 
 WAIT_SECONDS = 10
-WINDOW_TITLE = "Carnet Echo — communauté locale"
+WINDOW_TITLE = "Carnet Echo — Communauté"
 DRAFT = "Synthetic draft only; never send this text."
 
 
@@ -116,7 +116,7 @@ class CommunityLocal(unittest.TestCase):
         lock = community / "world.lock"
         with self.launch(env) as writer:
             writer.wait(lambda: writer.find_label("Aucune conversation active"))
-            writer.click("Nouvelle conversation")
+            writer.start_thread("Rook")
             writer.wait(lambda: writer.find_label("Conversation locale. Aucun envoi automatique."))
             original = snapshot.read_bytes()
             lock_bytes = lock.read_bytes()
@@ -192,7 +192,10 @@ class CommunityLocal(unittest.TestCase):
                                    "Aucun accès à la Library",
                                    "Seuls Envoyer et Continuer la réponse transmettent des messages à Ollama"):
                         self.assertIn(phrase, disclosure)
-                    self.assertIsNotNone(ui.find(None, "À propos de Rook"))
+                    if run == 0:
+                        ui.wait(lambda: ui.find_label("Aucune conversation active"))
+                        ui.start_thread("Rook")
+                    ui.wait(lambda: ui.find(None, "À propos de Rook"))
                     self.assertIsNotNone(ui.find(None, "Paramètres"))
 
                     transcript = ui.find(None, "Transcription de la conversation")
@@ -206,9 +209,6 @@ class CommunityLocal(unittest.TestCase):
                         self.assertIsNotNone(ui.find("push button", name),
                                              f"accessible button {name!r} must be present")
 
-                    if run == 0:
-                        ui.wait(lambda: ui.find_label("Aucune conversation active"))
-                        self.assertTrue(ui.click("Nouvelle conversation"))
                     ui.wait(lambda: ui.find_label("Conversation locale. Aucun envoi automatique."))
                     self.assertEqual(ui.editable_text(composer), "",
                                      "Draft must not survive restart")
@@ -220,7 +220,9 @@ class CommunityLocal(unittest.TestCase):
                     self.assertEqual(ui.editable_text(composer), DRAFT)
                     self.assertEqual(transcript.get_child_count(), 0, "draft must not become a turn")
                     if run == 0:
-                        self.assertTrue(ui.click("Nouvelle conversation"))
+                        ui.start_thread("Kit")
+                        ui.wait(lambda: ui.find(None, "À propos de Kit"))
+                        ui.wait(lambda: ui.find("push button", "Envoyer le message à Kit"))
                         ui.wait(lambda: ui.editable_text(composer) == "")
                         self.assertEqual(ui.editable_text(composer), "", "New must open with an empty draft")
                         self.assertTrue(composer.get_editable_text_iface().set_text_contents(DRAFT))
@@ -234,8 +236,8 @@ class CommunityLocal(unittest.TestCase):
                     if run == 0:
                         first_snapshot = snapshot
                         self.assertEqual(json.loads(snapshot)["threads"], {
-                            thread: {"persona_id": "rook", "archived": False, "history": []}
-                            for thread in ("1", "2")
+                            thread: {"persona_id": persona, "archived": False, "history": []}
+                            for thread, persona in (("1", "rook"), ("2", "kit"))
                         })
                     else:
                         self.assertEqual(snapshot, first_snapshot,
@@ -291,6 +293,15 @@ class CommunityLocal(unittest.TestCase):
 
         def wait(self, operation):
             return wait_for(operation, self.process, self.diagnostics)
+
+        def start_thread(self, persona):
+            self.click("Nouvelle conversation")
+            # GTK can expose the dialog action label twice through AT-SPI.
+            label = f"Avec {persona}"
+            button = self.wait(lambda: self.find("push button", label)
+                               or self.find("push button", f"{label} {label}"))
+            if not button.get_action_iface().do_action(0):
+                raise AssertionError(f"AT-SPI action failed for {label!r}")
 
         def click(self, name, role="push button"):
             button = self.find(role, name)

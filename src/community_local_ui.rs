@@ -1,5 +1,5 @@
 use carnet_echo::community_local::{
-    continue_answer, prepare_reply_with_limit, ChatEngine, ContextReply, Message, Ollama,
+    continue_answer, prepare_reply_with_limit, ChatEngine, ContextReply, Message, Ollama, Persona,
     ReplyLimit, Role, SelectedOllama, MAX_USER_BYTES, MIN_CONTINUATION_BYTES, MODEL,
 };
 use carnet_echo::community_memory::{
@@ -19,6 +19,7 @@ use std::{
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(40);
+#[cfg(test)]
 const ROOK: &str = "rook";
 
 struct Session {
@@ -31,6 +32,11 @@ struct Session {
 }
 
 impl Session {
+    fn persona(&self) -> Option<Persona> {
+        let thread = self.store.threads().get(&self.active_id?)?;
+        Persona::from_id(thread.persona_id())
+    }
+
     fn history(&self) -> &[Message] {
         self.active_id
             .and_then(|id| self.store.threads().get(&id))
@@ -69,7 +75,10 @@ struct Widgets {
     archives: gtk::ToggleButton,
     archive_action: gtk::Button,
     delete_conversation: gtk::Button,
-    block_rook: gtk::Button,
+    heading: gtk::Label,
+    details: gtk::MenuButton,
+    profile: gtk::Label,
+    block_persona: gtk::Button,
     blocked_list: gtk::Box,
     rebuilding: Cell<bool>,
     status: gtk::Label,
@@ -113,7 +122,7 @@ fn build_window(
 ) -> Rc<Widgets> {
     let window = gtk::ApplicationWindow::builder()
         .application(app)
-        .title("Carnet Echo — communauté locale")
+        .title("Carnet Echo — Communauté")
         .default_width(720)
         .default_height(700)
         .build();
@@ -124,25 +133,21 @@ fn build_window(
     layout.set_margin_start(18);
     layout.set_margin_end(18);
 
-    let heading = gtk::Label::new(Some("Rook"));
+    let heading = gtk::Label::new(None);
     heading.set_xalign(0.0);
     heading.add_css_class("title-2");
-    let persona_hint = "Rook est une persona artificielle, pas une personne réelle. Il aime les petits rituels du quotidien, les échecs et les énigmes de logique.";
-    heading.set_tooltip_text(Some(persona_hint));
     let details = gtk::MenuButton::builder()
         .icon_name("help-about-symbolic")
-        .tooltip_text("À propos de Rook")
         .build();
-    details.update_property(&[gtk::accessible::Property::Label("À propos de Rook")]);
-    let profile = gtk::Label::new(Some(persona_hint));
+    let profile = gtk::Label::new(None);
     profile.set_wrap(true);
     profile.set_max_width_chars(38);
     profile.set_xalign(0.0);
     let profile_popover = gtk::Popover::new();
     let profile_content = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    let block_rook = gtk::Button::with_label("Bloquer Rook");
+    let block_persona = gtk::Button::new();
     profile_content.append(&profile);
-    profile_content.append(&block_rook);
+    profile_content.append(&block_persona);
     profile_popover.set_child(Some(&profile_content));
     details.set_popover(Some(&profile_popover));
     let heading_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -358,9 +363,7 @@ fn build_window(
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let send = gtk::Button::with_label("Envoyer");
     send.add_css_class("suggested-action");
-    send.update_property(&[gtk::accessible::Property::Label(
-        "Envoyer le message à Rook",
-    )]);
+
     let cancel = gtk::Button::with_label("Annuler");
     cancel.update_property(&[gtk::accessible::Property::Label(
         "Annuler la génération en cours",
@@ -388,7 +391,10 @@ fn build_window(
         delete_conversation: delete_conversation.clone(),
         archives: archives.clone(),
         archive_action: archive_action.clone(),
-        block_rook: block_rook.clone(),
+        heading,
+        details,
+        profile,
+        block_persona: block_persona.clone(),
         blocked_list,
         rebuilding: Cell::new(false),
         status,
@@ -471,9 +477,10 @@ fn build_window(
     });
     new_conversation.connect_clicked({
         let widgets = Rc::downgrade(&widgets);
+        let window = window.downgrade();
         move |_| {
-            if let Some(widgets) = widgets.upgrade() {
-                create_conversation(&widgets);
+            if let (Some(widgets), Some(window)) = (widgets.upgrade(), window.upgrade()) {
+                choose_persona(&window, &widgets);
             }
         }
     });
@@ -517,11 +524,15 @@ fn build_window(
             }
         }
     });
-    block_rook.connect_clicked({
+    block_persona.connect_clicked({
         let weak = Rc::downgrade(&widgets);
         move |_| {
             if let Some(widgets) = weak.upgrade() {
-                apply_action(&widgets, WorldAction::Block);
+                let persona = widgets.session.borrow().persona();
+                if let Some(persona) = persona {
+                    widgets.details.popdown();
+                    apply_action(&widgets, WorldAction::Block(persona));
+                }
             }
         }
     });
@@ -789,7 +800,10 @@ fn start_generation(widgets: &Widgets, pending: Pending) {
             .set_text("Annulez ou attendez la requête en cours.");
         return;
     }
-    let Some(thread_id) = state.active_id.filter(|_| can_send(&state)) else {
+    let (Some(thread_id), Some(persona)) = (
+        state.active_id.filter(|_| can_send(&state)),
+        state.persona(),
+    ) else {
         return;
     };
     if matches!(pending, Pending::Send(_)) && state.history().len() / 2 >= MAX_PAIRS_PER_THREAD {
@@ -841,7 +855,7 @@ fn start_generation(widgets: &Widgets, pending: Pending) {
     let spawn_result = thread::Builder::new()
         .name("carnet-echo-local-chat".into())
         .spawn(move || {
-            let local = SelectedOllama(&model);
+            let local = SelectedOllama::for_persona(&model, persona);
             let backend = engine.as_deref().unwrap_or(&local);
             let result = if continuing {
                 continue_answer(
@@ -886,10 +900,14 @@ fn start_generation(widgets: &Widgets, pending: Pending) {
     widgets.refresh_models.set_sensitive(false);
     if continuing {
         update_controls(widgets, &widgets.session.borrow());
-        widgets.status.set_text("Rook prépare la suite…");
+        widgets
+            .status
+            .set_text(&format!("{} prépare la suite…", persona.name()));
     } else {
         render_view(widgets);
-        widgets.status.set_text("Rook prépare une réponse locale…");
+        widgets
+            .status
+            .set_text(&format!("{} prépare une réponse…", persona.name()));
     }
 }
 
@@ -935,7 +953,7 @@ fn can_send(state: &Session) -> bool {
             .active_id
             .and_then(|id| state.store.threads().get(&id))
             .is_some_and(|thread| {
-                thread.persona_id() == ROOK
+                Persona::from_id(thread.persona_id()).is_some()
                     && !thread.is_archived()
                     && !state.store.blocked_personas().contains(thread.persona_id())
             })
@@ -945,8 +963,51 @@ fn render_view(widgets: &Widgets) {
     render_view_at(widgets, None);
 }
 
+fn render_profile(widgets: &Widgets, state: &Session) {
+    let persona = state.persona();
+    let name = persona.map_or_else(
+        || {
+            if state.active_id.is_some() {
+                "Persona indisponible"
+            } else {
+                "Communauté"
+            }
+        },
+        Persona::name,
+    );
+    widgets.heading.set_text(name);
+    widgets
+        .heading
+        .set_tooltip_text(persona.map(Persona::description));
+    widgets.details.set_visible(persona.is_some());
+    let send_label = persona.map_or_else(
+        || "Envoyer le message".to_owned(),
+        |p| format!("Envoyer le message à {}", p.name()),
+    );
+    widgets
+        .send
+        .update_property(&[gtk::accessible::Property::Label(&send_label)]);
+    if let Some(persona) = persona {
+        let about = format!("À propos de {name}");
+        widgets.details.set_tooltip_text(Some(&about));
+        widgets
+            .details
+            .update_property(&[gtk::accessible::Property::Label(&about)]);
+        widgets.profile.set_text(persona.description());
+        let blocked = state.store.blocked_personas().contains(persona.id());
+        widgets.block_persona.set_sensitive(!blocked);
+        let label = if blocked {
+            format!("{name} : contact bloqué")
+        } else {
+            format!("Bloquer {name}")
+        };
+        widgets.block_persona.set_label(&label);
+    }
+}
+
 fn render_view_at(widgets: &Widgets, reading_position: Option<f64>) {
     let state = widgets.session.borrow();
+    render_profile(widgets, &state);
     let pending = state
         .worker
         .as_ref()
@@ -1038,9 +1099,10 @@ fn refresh_threads(widgets: &Widgets, preferred: Option<ThreadId>) {
     for (&id, thread) in state.store.threads() {
         if thread.is_archived() == archived {
             first.get_or_insert(id);
+            let name = Persona::from_id(thread.persona_id()).map_or("Indisponible", Persona::name);
             widgets
                 .conversations
-                .append(Some(&id.to_string()), &format!("Conversation {id}"));
+                .append(Some(&id.to_string()), &format!("{name} · {id}"));
         }
     }
     state.active_id = preferred
@@ -1065,6 +1127,9 @@ fn describe_thread(widgets: &Widgets) {
     widgets.status.set_text(match state.active_id {
         None if widgets.archives.is_active() => "Aucune conversation archivée.",
         None => "Aucune conversation active. Créez une nouvelle conversation.",
+        Some(_) if state.persona().is_none() => {
+            "Persona indisponible. Conversation en lecture seule."
+        }
         Some(_) if widgets.archives.is_active() => "Conversation archivée, en lecture seule.",
         Some(_) if !can_send(&state) => {
             "Conversation en lecture seule. Consultez les personas bloquées dans Paramètres."
@@ -1073,13 +1138,60 @@ fn describe_thread(widgets: &Widgets) {
     });
 }
 
-fn create_conversation(widgets: &Widgets) {
+fn choose_persona(window: &gtk::ApplicationWindow, widgets: &Rc<Widgets>) {
+    let dialog = gtk::MessageDialog::builder()
+        .application(&widgets.app)
+        .transient_for(window)
+        .destroy_with_parent(true)
+        .modal(true)
+        .text("Avec qui souhaitez-vous discuter ?")
+        .build();
+    dialog.add_button("Annuler", gtk::ResponseType::Cancel);
+    dialog.set_default_response(gtk::ResponseType::Cancel);
+    let mut profiles = Vec::new();
+    for (index, persona) in Persona::ALL.into_iter().enumerate() {
+        let blocked = widgets
+            .session
+            .borrow()
+            .store
+            .blocked_personas()
+            .contains(persona.id());
+        let label = format!("Avec {}", persona.name());
+        let button = dialog.add_button(&label, gtk::ResponseType::Other(index as u16));
+        button.set_sensitive(!blocked);
+        let description = if blocked {
+            "Contact bloqué. Débloquez-le dans Paramètres."
+        } else {
+            persona.description()
+        };
+        profiles.push(format!("{} — {description}", persona.name()));
+    }
+    dialog.set_secondary_text(Some(&profiles.join("\n\n")));
+    let weak = Rc::downgrade(widgets);
+    dialog.connect_response(move |dialog, response| {
+        dialog.close();
+        if let gtk::ResponseType::Other(index) = response {
+            if let (Some(widgets), Some(&persona)) =
+                (weak.upgrade(), Persona::ALL.get(usize::from(index)))
+            {
+                create_conversation(&widgets, persona);
+            }
+        }
+    });
+    dialog.present();
+}
+
+fn create_conversation(widgets: &Widgets, persona: Persona) {
     let result = {
         let mut state = widgets.session.borrow_mut();
-        if state.closed || state.worker.is_some() {
+        if state.closed
+            || state.worker.is_some()
+            || widgets.archives.is_active()
+            || state.store.blocked_personas().contains(persona.id())
+        {
             return;
         }
-        state.store.create(ROOK)
+        state.store.create(persona.id())
     };
     match result {
         Ok(id) => {
@@ -1123,7 +1235,7 @@ enum WorldAction {
     Archive(ThreadId),
     Restore(ThreadId),
     Delete(ThreadId),
-    Block,
+    Block(Persona),
     Unblock(String),
     Reset,
 }
@@ -1142,11 +1254,11 @@ fn apply_action(widgets: &Rc<Widgets>, action: WorldAction) {
         }
         let affected = state.worker.as_ref().is_some_and(|worker| match &action {
             WorldAction::Archive(id) => *id == worker.thread_id,
-            WorldAction::Block => state
+            WorldAction::Block(persona) => state
                 .store
                 .threads()
                 .get(&worker.thread_id)
-                .is_some_and(|thread| thread.persona_id() == ROOK),
+                .is_some_and(|thread| thread.persona_id() == persona.id()),
             WorldAction::Reset => true,
             _ => false,
         });
@@ -1154,7 +1266,7 @@ fn apply_action(widgets: &Rc<Widgets>, action: WorldAction) {
             WorldAction::Archive(id) => state.store.archive(*id),
             WorldAction::Restore(id) => state.store.restore(*id),
             WorldAction::Delete(id) => state.store.delete_archived(*id),
-            WorldAction::Block => state.store.block(ROOK),
+            WorldAction::Block(persona) => state.store.block(persona.id()),
             WorldAction::Unblock(persona) => state.store.unblock(persona),
             WorldAction::Reset => state.store.reset(),
         };
@@ -1200,7 +1312,12 @@ fn apply_action(widgets: &Rc<Widgets>, action: WorldAction) {
         }
         WorldAction::Restore(_) => "Conversation restaurée.",
         WorldAction::Delete(_) => "Conversation supprimée définitivement.",
-        WorldAction::Block => "Rook est bloqué dans toutes ses conversations.",
+        WorldAction::Block(persona) => {
+            return widgets.status.set_text(&format!(
+                "{} est bloqué dans toutes ses conversations.",
+                persona.name()
+            ))
+        }
         WorldAction::Unblock(_) => "Persona débloquée. Aucun envoi automatique.",
         WorldAction::Reset => "Le monde local a été réinitialisé.",
     });
@@ -1216,19 +1333,16 @@ fn refresh_blocked_list(widgets: &Rc<Widgets>) {
     clear_transcript(&widgets.blocked_list);
     let state = widgets.session.borrow();
     let blocked = state.store.blocked_personas();
-    widgets.block_rook.set_sensitive(!blocked.contains(ROOK));
-    widgets.block_rook.set_label(if blocked.contains(ROOK) {
-        "Rook est bloqué"
-    } else {
-        "Bloquer Rook"
-    });
     if blocked.is_empty() {
         widgets
             .blocked_list
             .append(&gtk::Label::new(Some("Aucune")));
     }
     for persona in blocked {
-        let name = if persona == ROOK { "Rook" } else { persona };
+        let name = match Persona::from_id(persona) {
+            Some(profile) => profile.name().to_owned(),
+            None => format!("contact indisponible ({persona})"),
+        };
         let button = gtk::Button::with_label(&format!("Débloquer {name}"));
         let persona = persona.clone();
         let weak = Rc::downgrade(widgets);
@@ -1391,10 +1505,11 @@ fn clear_transcript(transcript: &gtk::Box) {
     }
 }
 
-fn message_card(role: &Role, content: &str, markdown: bool) -> gtk::Grid {
+fn message_card(role: &Role, content: &str, markdown: bool, persona: Option<Persona>) -> gtk::Grid {
+    let speaker = persona.map_or("Persona indisponible", Persona::name);
     let (name, class, column) = match role {
         Role::User => ("Vous", "iw-outgoing", 1),
-        Role::Assistant => ("Rook", "iw-incoming", 0),
+        Role::Assistant => (speaker, "iw-incoming", 0),
     };
     // The viewport can be taller than a short thread; only the viewport should grow.
     let row = gtk::Grid::builder()
@@ -1448,12 +1563,14 @@ fn render_transcript(
     let thread = state
         .active_id
         .and_then(|id| state.store.threads().get(&id));
+    let persona = state.persona();
     let mut anchor = None;
     for (index, message) in messages.iter().enumerate() {
         let row = message_card(
             &message.role,
             &message.content,
             message.role == Role::Assistant,
+            persona,
         );
         if message.role == Role::Assistant {
             let pair = index / 2 + 1;
@@ -1486,13 +1603,14 @@ fn render_transcript(
         widgets.transcript.append(&row);
     }
     if let Some(text) = pending {
-        let row = message_card(&Role::User, text, false);
+        let row = message_card(&Role::User, text, false, persona);
         anchor = Some(row.downgrade());
         widgets.transcript.append(&row);
         widgets.transcript.append(&message_card(
             &Role::Assistant,
             "Prépare une réponse…",
             false,
+            persona,
         ));
     }
     let Some(anchor) = anchor else { return };
@@ -2169,6 +2287,88 @@ mod tests {
 
     #[test]
     #[ignore = "requires a GTK display; run individually with DISPLAY available"]
+    fn contact_chooser_cancels_without_writing_and_respects_blocks() {
+        let app = test_app("org.carnetecho.LocalContactChooserTest");
+        let widgets = build_with_engine(&app, Arc::new(FakeEngine));
+        let choose = || {
+            widgets.new_conversation.emit_clicked();
+            app.windows()
+                .into_iter()
+                .find_map(|w| w.downcast::<gtk::MessageDialog>().ok())
+                .unwrap()
+        };
+        widgets.composer.buffer().set_text("Brouillon");
+        choose().response(gtk::ResponseType::Cancel);
+        assert_eq!(widgets.composer.buffer().char_count(), 9);
+        assert_eq!(widgets.session.borrow().store.threads().len(), 1);
+        choose().response(gtk::ResponseType::Other(1));
+        assert_eq!(widgets.heading.text(), "Kit");
+        assert_eq!(
+            widgets.block_persona.label().as_deref(),
+            Some("Bloquer Kit")
+        );
+        assert_eq!(widgets.composer.buffer().char_count(), 0);
+        assert!(widgets.session.borrow().history().is_empty());
+        widgets.block_persona.emit_clicked();
+        let dialog = choose();
+        assert!(!dialog
+            .widget_for_response(gtk::ResponseType::Other(1))
+            .unwrap()
+            .is_sensitive());
+        dialog.response(gtk::ResponseType::Other(1));
+        drop(dialog);
+        assert_eq!(widgets.session.borrow().store.threads().len(), 2);
+        switch_conversation(&widgets, 1);
+        assert_eq!(widgets.heading.text(), "Rook");
+        assert!(widgets.send.is_sensitive());
+        assert_eq!(widgets.composer.buffer().char_count(), 9);
+        close_and_release(&app, widgets);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run individually with DISPLAY available"]
+    fn kit_and_rook_keep_separate_drafts_speakers_and_blocks() {
+        let app = test_app("org.carnetecho.LocalContactsTest");
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WorldStore::open(dir.path()).unwrap();
+        let rook = store.create("rook").unwrap();
+        let kit = store.create("kit").unwrap();
+        let unknown = store.create("unavailable").unwrap();
+        store
+            .commit_pair(unknown, "Ancienne question", "Ancienne réponse")
+            .unwrap();
+        let widgets = build_window(&app, store, Some(Arc::new(FakeEngine)), None);
+        let buffer = widgets.composer.buffer();
+        buffer.set_text("Brouillon privé");
+        switch_conversation(&widgets, kit);
+        assert!(widgets.send.is_sensitive());
+        assert_eq!(buffer.char_count(), 0);
+        buffer.set_text("Une idée");
+        widgets.send.emit_clicked();
+        assert!(widgets.status.text().starts_with("Kit prépare"));
+        wait_for_worker(&widgets);
+        assert_eq!(
+            transcript_text(&widgets.transcript),
+            "Vous\nUne idée\n\nKit\nRéponse à Une idée"
+        );
+        switch_conversation(&widgets, rook);
+        assert_eq!(
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), false),
+            "Brouillon privé"
+        );
+        widgets.block_persona.emit_clicked();
+        assert!(!widgets.send.is_sensitive());
+        switch_conversation(&widgets, kit);
+        assert!(widgets.send.is_sensitive());
+        switch_conversation(&widgets, unknown);
+        assert!(!widgets.send.is_sensitive());
+        let text = transcript_text(&widgets.transcript);
+        assert!(text.contains("Ancienne réponse") && !text.contains("Rook"));
+        close_and_release(&app, widgets);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run individually with DISPLAY available"]
     fn restart_preserves_threads_archive_and_block_then_delete_and_reset() {
         let app = test_app("org.carnetecho.LocalRestartTest");
         let dir = tempfile::tempdir().unwrap();
@@ -2187,17 +2387,17 @@ mod tests {
         };
         let widgets = open();
         assert!(!widgets.send.is_sensitive());
-        widgets.new_conversation.emit_clicked();
+        create_conversation(&widgets, Persona::Rook);
         widgets.composer.buffer().set_text("Premier échange");
         widgets.send.emit_clicked();
         wait_for_worker(&widgets);
-        widgets.new_conversation.emit_clicked();
+        create_conversation(&widgets, Persona::Rook);
         widgets.composer.buffer().set_text("Second échange");
         widgets.send.emit_clicked();
         wait_for_worker(&widgets);
         widgets.composer.buffer().set_text("Brouillon de session");
         widgets.archive_action.emit_clicked();
-        widgets.block_rook.emit_clicked();
+        widgets.block_persona.emit_clicked();
         close_and_release(&app, widgets);
 
         let widgets = open();
@@ -2266,9 +2466,42 @@ mod tests {
 
     #[test]
     #[ignore = "requires a GTK display; run individually with DISPLAY available"]
+    fn blocking_kit_during_continuation_rejects_late_reply_after_unblock() {
+        let app = test_app("org.carnetecho.KitLateContinuation");
+        let release = Arc::new(AtomicBool::new(false));
+        let widgets = build_with_engine(&app, Arc::new(GatedEngine(release.clone())));
+        widgets.composer.buffer().set_text("Brouillon Rook");
+        create_conversation(&widgets, Persona::Kit);
+        widgets
+            .session
+            .borrow_mut()
+            .store
+            .commit_reply(2, "Question Kit", "Début Kit", None, true)
+            .unwrap();
+        render_view(&widgets);
+        widgets.composer.buffer().set_text("Brouillon Kit");
+        widgets.continue_button.emit_clicked();
+        assert_eq!(widgets.status.text(), "Kit prépare la suite…");
+        widgets.block_persona.emit_clicked();
+        apply_action(&widgets, WorldAction::Unblock("kit".into()));
+        release.store(true, Ordering::Release);
+        wait_for_worker(&widgets);
+        let state = widgets.session.borrow();
+        assert_eq!(state.history()[1].content, "Début Kit");
+        assert!(state.store.threads()[&2].is_truncated(1));
+        assert!(state.store.threads()[&1].history().is_empty());
+        assert_eq!(state.drafts[&1], "Brouillon Rook");
+        assert_eq!(state.drafts[&2], "Brouillon Kit");
+        assert!(widgets.continue_button.is_sensitive());
+        drop(state);
+        close_and_release(&app, widgets);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run individually with DISPLAY available"]
     fn delayed_reply_stays_invalid_after_restore_and_unblock() {
         let app = test_app("org.carnetecho.LocalInvalidationTest");
-        for action in [WorldAction::Archive(1), WorldAction::Block] {
+        for action in [WorldAction::Archive(1), WorldAction::Block(Persona::Rook)] {
             let release = Arc::new(AtomicBool::new(false));
             let widgets = build_with_engine(&app, Arc::new(GatedEngine(release.clone())));
             widgets.composer.buffer().set_text("Message retardé");
@@ -2280,7 +2513,7 @@ mod tests {
                     widgets.archive_action.emit_clicked();
                     assert_eq!(widgets.session.borrow().active_id, Some(id));
                 }
-                WorldAction::Block => apply_action(&widgets, WorldAction::Unblock(ROOK.into())),
+                WorldAction::Block(_) => apply_action(&widgets, WorldAction::Unblock(ROOK.into())),
                 _ => (),
             }
             assert!(widgets
@@ -2469,7 +2702,7 @@ mod tests {
     fn switching_and_creating_are_disabled_until_cancel_cleanup() {
         let app = test_app("org.carnetecho.LocalSwitchWaitTest");
         let widgets = build_with_engine(&app, Arc::new(WaitForCancel));
-        create_conversation(&widgets);
+        create_conversation(&widgets, Persona::Rook);
         widgets.composer.buffer().set_text("Texte temporaire");
         begin_send(&widgets);
         assert!(!widgets.conversations.is_sensitive());
@@ -2477,7 +2710,7 @@ mod tests {
         assert!(!widgets.delete_conversation.is_visible());
         assert!(widgets.archive_action.is_sensitive());
         switch_conversation(&widgets, 1);
-        create_conversation(&widgets);
+        create_conversation(&widgets, Persona::Rook);
         assert_eq!(widgets.session.borrow().active_id, Some(2));
         assert_eq!(widgets.session.borrow().store.threads().len(), 2);
         cancel_request(&widgets, "Annulée");
@@ -2504,7 +2737,7 @@ mod tests {
         widgets.send.emit_clicked();
         wait_for_worker(&widgets);
         composer.set_text("Brouillon du premier fil");
-        widgets.new_conversation.emit_clicked();
+        create_conversation(&widgets, Persona::Rook);
         assert!(widgets.transcript.first_child().is_none());
         assert_eq!(composer.char_count(), 0);
         composer.set_text("Second sujet");
@@ -2607,7 +2840,7 @@ mod tests {
             "Brouillon envoyé"
         );
         assert!(widgets.status.text().contains("Génération annulée"));
-        widgets.new_conversation.emit_clicked();
+        create_conversation(&widgets, Persona::Rook);
         assert!(widgets.session.borrow().history().is_empty());
         assert_eq!(
             widgets.composer.buffer().text(
@@ -2871,7 +3104,7 @@ mod tests {
             .contains(&text))
         .is_some());
         viewer.popdown();
-        widgets.new_conversation.emit_clicked();
+        create_conversation(&widgets, Persona::Rook);
         assert!(!viewer.is_visible());
         assert!(find_widget(viewer.upcast_ref(), &|label: &gtk::Label| label
             .text()
