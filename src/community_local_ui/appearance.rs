@@ -1,12 +1,26 @@
 use super::{Persona, Widgets};
 use crate::theme;
 use gtk::prelude::*;
-use std::rc::Rc;
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, io, rc::Rc};
 
 const DEFAULT_INSET: f64 = 14.0;
 
+#[derive(Deserialize, Serialize)]
+struct Preferences {
+    version: u8,
+    theme: String,
+    outgoing: String,
+    personas: BTreeMap<String, String>,
+    names: bool,
+    left: i32,
+    right: i32,
+    offset: i32,
+}
+
 pub(super) struct Appearance {
     theme: gtk::DropDown,
+    save_status: gtk::Label,
     names: gtk::CheckButton,
     left: gtk::SpinButton,
     right: gtk::SpinButton,
@@ -143,6 +157,14 @@ impl Appearance {
         page.append(&left_row);
         page.append(&right_row);
         page.append(&reset);
+        let save_status = gtk::Label::builder()
+            .label("Enregistrement automatique sur cet appareil")
+            .wrap(true)
+            .max_width_chars(32)
+            .xalign(0.0)
+            .build();
+        page.insert_child_after(&save_status, Some(&back));
+
         let pages = gtk::Stack::builder()
             .vhomogeneous(false)
             .hhomogeneous(true)
@@ -198,6 +220,7 @@ impl Appearance {
         });
         Self {
             theme,
+            save_status,
             names,
             left,
             right,
@@ -208,8 +231,70 @@ impl Appearance {
         }
     }
 
+    fn restore(&self, store: &super::WorldStore) -> io::Result<()> {
+        let Some(bytes) = store.read_appearance()? else {
+            return Ok(());
+        };
+        let prefs: Preferences = serde_json::from_slice(&bytes)?;
+        if prefs.version != 1 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.theme.set_selected(match prefs.theme.as_str() {
+            "dark" => 1,
+            "cherry" => 2,
+            _ => 0,
+        });
+        self.accent
+            .set_selected(theme::color_index(&prefs.outgoing));
+        for (persona, (_, choice)) in Persona::ALL.iter().zip(&self.contacts) {
+            if let Some(color) = prefs.personas.get(persona.id()) {
+                choice.set_selected(theme::color_index(color));
+            }
+        }
+        self.names.set_active(prefs.names);
+        // Spin buttons enforce the same bounds for saved and manually entered values.
+        self.left.set_value(f64::from(prefs.left));
+        self.right.set_value(f64::from(prefs.right));
+        self.offset.set_value(f64::from(prefs.offset));
+        Ok(())
+    }
+
+    fn save(&self, store: &super::WorldStore) -> io::Result<()> {
+        let prefs = Preferences {
+            version: 1,
+            theme: match self.theme.selected() {
+                1 => "dark",
+                2 => "cherry",
+                _ => "system",
+            }
+            .into(),
+            outgoing: theme::color_id(self.accent.selected()).into(),
+            personas: Persona::ALL
+                .iter()
+                .zip(&self.contacts)
+                .map(|(persona, (_, choice))| {
+                    (
+                        persona.id().into(),
+                        theme::color_id(choice.selected()).into(),
+                    )
+                })
+                .collect(),
+            names: self.names.is_active(),
+            left: self.left.value_as_int(),
+            right: self.right.value_as_int(),
+            offset: self.offset.value_as_int(),
+        };
+        store.write_appearance(&serde_json::to_vec(&prefs)?)
+    }
+
     pub(super) fn connect(window: &gtk::ApplicationWindow, widgets: &Rc<Widgets>) {
         let appearance = &widgets.appearance;
+        let writable = appearance.restore(&widgets.session.borrow().store).is_ok();
+        if !writable {
+            appearance
+                .save_status
+                .set_text("Préférences illisibles. Modifications temporaires uniquement.");
+        }
         let weak = Rc::downgrade(widgets);
         let refresh = move || {
             if let Some(widgets) = weak.upgrade() {
@@ -222,6 +307,15 @@ impl Appearance {
                 return;
             };
             Self::refresh(&widgets);
+            if writable {
+                let style = &widgets.appearance;
+                let saved = style.save(&widgets.session.borrow().store).is_ok();
+                style.save_status.set_text(if saved {
+                    "Préférences enregistrées sur cet appareil"
+                } else {
+                    "Échec de l’enregistrement. Modifications temporaires uniquement."
+                });
+            }
         };
         for choice in [&appearance.theme, &appearance.accent]
             .into_iter()
