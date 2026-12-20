@@ -4,7 +4,7 @@
 
 ## Getting Started
 
-Inner World is an early Linux desktop project, growing out of Carnet Echo. Its first public Community proof of concept (POC) lets you have a free-form conversation with one clearly artificial persona using a local Ollama model. This is a source-based preview, not a packaged release or the complete product.
+Inner World is an early Linux desktop project, growing out of Carnet Echo. Its Community proof of concept (POC) lets you chat with two artificial personas, Rook and Kit, in separate one-on-one threads. Each persona can have a [preferred model](docs/guides/community-local-poc.md#choose-a-model). You can override it temporarily for one thread. Changing models doesn’t change their identities. Threads don’t share history or summaries, and there are no group chats or automatic introductions. This is a source-based preview, not a packaged release or the complete product.
 
 ### Try the local Community POC
 
@@ -18,7 +18,9 @@ cargo run --locked -- --community-local
 make run
 ```
 
-Write a message and choose **Envoyer**. The interface is currently in French. You can switch among separate conversations and drafts in the same window. Completed exchanges and explicit thread actions are saved locally. Closing the window discards unsent drafts and pending requests, not saved threads. There is no Library access or remote fallback. See the [local POC guide](docs/guides/community-local-poc.md) for what is sent, limits, and trial guidance.
+Choose **Nouvelle conversation** to preview the profiles in a French modal dialog. Select **Avec Rook** or **Avec Kit** to start a thread, or **Annuler** to cancel. Blocked contacts are disabled. Write a message and choose **Envoyer**. You can switch among separate conversations and drafts in the same window. Completed exchanges and explicit thread actions are saved locally. Closing the window discards unsent drafts and pending requests, not saved threads. There is no Library access or remote fallback.
+
+Ollama is the default. [Codex · Luna · Distant](docs/guides/community-local-poc.md#choose-luna) is the optional remote choice in the same model picker. Choosing Luna shows a warning once; each explicit send or continuation then uses the ChatGPT subscription without a per-turn confirmation. The prompt may include recent messages from that thread and is sent to OpenAI over the Internet. Selecting or saving Luna alone sends nothing. No live in-thread request has been verified.
 
 ## Overview
 
@@ -36,7 +38,7 @@ The app keeps the `carnet-echo` executable and data identity for compatibility. 
 
 ## Installation
 
-The supported path for this POC is to build from source on Linux. Use Rust/Cargo **1.89 or newer**, `pkg-config`, GTK 4 development libraries, and a graphical session to run the desktop app. The local Community POC additionally requires `/usr/bin/curl`, a running local Ollama service, and at least one installed GGUF chat model. Choose it under **Modèle : …**. The POC requires a 12,288-token context window. Install and administer Ollama and its model separately; the app does not start the service or download models.
+The supported path for this POC is to build from source on Linux. Use Rust/Cargo **1.89 or newer**, `pkg-config`, GTK 4 development libraries, and a graphical session to run the desktop app. The local Community POC additionally requires `/usr/bin/curl`, a running local Ollama service, and at least one installed GGUF chat model. Choose it under **Local · …** in an active thread. The POC requires a 12,288-token context window. Install and administer Ollama and its model separately; the app does not start the service or download models.
 
 From the cloned repository, build the GTK application with:
 
@@ -58,15 +60,15 @@ Close the development app first. Search for **Inner World** in the application m
 
 ## Usage
 
-Use **Thème** in the window’s title bar to choose **Système**, **Sombre** or **Cerise**. The choice applies to the current window; **Système** leaves colors to GTK and your desktop accessibility settings. See the [appearance and accessibility notes](docs/guides/community-local-poc.md#appearance-and-accessibility).
+In live Community, open **Paramètres → Apparence** to choose **Thème** (**Système**, **Sombre** or **Cerise**), show speaker names, set separate bubble colors for yourself and each persona, move your bubbles inward or adjust both inner margins. Appearance changes apply immediately and are saved locally for the next launch. The Library and scripted demo keep their title-bar theme selector. See [appearance and accessibility](docs/guides/community-local-poc.md#appearance-and-accessibility).
 
 - **Local conversation:** launch with `cargo run --locked -- --community-local` or `make run`. Each explicit send uses your message and a bounded window of the selected thread. When older exchanges no longer fit, the same local model can summarize them without replacing the original transcript. Inspect the saved summary under **Mémoire du fil**. There is no remote fallback, automatic archiving, background follow-up, or automatic Library export. See the [local POC guide](docs/guides/community-local-poc.md) for limits and data handling.
-- **Reply length:** In **Paramètres → Longueur maximale des réponses**, choose **Courte** (512 tokens), **Normale** (1,024), **Détaillée** (2,048, the default each session) or **Étendue** (4,096). Summaries use a separate 512-token limit. Each inference has a 600-second deadline.
+- **Ollama reply length:** In **Paramètres → Longueur maximale des réponses**, choose **Courte** (512 tokens), **Normale** (1,024), **Détaillée** (2,048, the default each session) or **Étendue** (4,096). Summaries use a separate 512-token limit. Each inference has a 600-second deadline.
 - **Interrupted replies:** Only the latest reply can be continued, and only if Ollama reported a length stop. Choose **Continuer la réponse** to ask the currently selected model to extend it in place. This sends the original question and a bounded tail of the reply, not your draft. **Annuler** keeps the saved reply and draft intact. The [combined reply limit](docs/guides/community-local-poc.md#reply-length-and-continuation) is 16 KiB.
 - **Library:** run `make run-library` to preserve the Library entry path; set `NOTES=/path/to/markdown` to open a folder. Launching the binary without arguments also preserves the existing Library behavior. Open a Markdown folder to browse and search notes. Theme suggestions are a separate optional remote action: review and explicitly confirm an excerpt before sending it. See [Library usage](docs/guides/library-usage.md).
 - **Synthetic Community demo:** a separate, older developer validation screen uses authored content and supplied replies. It is not the local model POC; see the [demo guide](docs/guides/community-demo.md) before trying it.
 
-The interface is currently French. Optional ChatGPT/Luna and Claude Code/Haiku subscription integrations are future targets only; they are not implemented or verified, and no paid API access is assumed.
+The interface is currently French. Claude Haiku is not connected. There is no paid API fallback.
 
 ## Development / Testing
 
