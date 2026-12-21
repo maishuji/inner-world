@@ -5,6 +5,8 @@ use crate::community_memory::Summary;
 #[derive(Debug)]
 pub struct ContextReply {
     pub text: String,
+    /// CLI evidence only, never parsed from model text.
+    pub web_sources: Option<Vec<String>>,
     pub truncated: bool,
     pub summary: Option<Summary>,
     pub omitted: usize,
@@ -265,6 +267,7 @@ pub fn prepare_reply_with_limit(
     check_cancel(cancel)?;
     let reply = result?;
     Ok(ContextReply {
+        web_sources: None,
         text: reply.text,
         truncated: reply.truncated,
         summary: selected.summary.cloned(),
@@ -330,6 +333,7 @@ pub fn continue_answer(
     let generated = engine.generate(&turns, cancel, limit)?;
     check_cancel(cancel)?;
     Ok(ContextReply {
+        web_sources: None,
         text: join_answer(partial, &generated.text)?,
         truncated: generated.truncated,
         summary: None,
