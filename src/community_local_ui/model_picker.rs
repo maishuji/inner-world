@@ -203,6 +203,8 @@ impl Picker {
             .set_tooltip_text(Some(&format!("{title}\n{detail}")));
         self.menu
             .update_property(&[gtk::accessible::Property::Description(&detail)]);
+        w.web.set_visible(remote);
+        w.web.set_sensitive(remote && writable && available);
         w.models.set_sensitive(writable);
         w.reply_limit
             .set_sensitive(!remote && state.worker.is_none() && !state.closed);
