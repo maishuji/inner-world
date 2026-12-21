@@ -227,6 +227,7 @@ class CommunityLocal(unittest.TestCase):
             ui.wait(lambda: ui.find_label("Aucune conversation active"))
             ui.start_thread("Kit")
             ui.wait(lambda: ui.find_label("Codex · Luna · Messages transmis à OpenAI via Internet"))
+            ui.wait(lambda: ui.find_label("Web : question seule"))
             self.assertIsNotNone(ui.find("push button", "Rechercher sur le Web"))
             self.assertIsNone(ui.find("dialog", "Modèle distant : Codex · Luna"))
             snapshot = (community / "world.json").read_bytes()

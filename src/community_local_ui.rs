@@ -79,6 +79,7 @@ struct Widgets {
     composer: gtk::TextView,
     send: gtk::Button,
     web: gtk::Button,
+    web_notice: gtk::Label,
     continue_button: gtk::Button,
     reply_limit: gtk::DropDown,
     cancel: gtk::Button,
@@ -372,6 +373,11 @@ fn build_window(
     status.set_wrap(true);
     status.set_xalign(0.0);
     layout.append(&status);
+    let web_notice = gtk::Label::builder()
+        .label("Web : question seule, partage possible avec des moteurs de recherche. L’échange reste dans le fil et peut servir de contexte aux prochains messages.")
+        .wrap(true).xalign(0.0).build();
+    web_notice.add_css_class("dim-label");
+    layout.append(&web_notice);
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let send = gtk::Button::with_label("Envoyer");
     send.add_css_class("suggested-action");
@@ -401,6 +407,7 @@ fn build_window(
         composer: composer.clone(),
         send: send.clone(),
         web: web.clone(),
+        web_notice,
         continue_button: gtk::Button::with_label("Continuer la réponse"),
         reply_limit,
         cancel: cancel.clone(),
