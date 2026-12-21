@@ -271,7 +271,7 @@ class CommunityLocal(unittest.TestCase):
                     disclosure = ui.text(window)
                     for phrase in ("Persona artificielle", "Brouillons non enregistrés",
                                    "Aucun accès à la Library",
-                                   "Luna : envoi à OpenAI via Internet · quota ChatGPT"):
+                                   "Luna : message et jusqu’à trois échanges récents, même locaux, envoyés à OpenAI via Internet · quota ChatGPT"):
                         self.assertIn(phrase, disclosure)
                     if run == 0:
                         ui.wait(lambda: ui.find_label("Aucune conversation active"))

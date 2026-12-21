@@ -186,13 +186,13 @@ impl Picker {
             "Ollama · Local — ouvrez une conversation pour choisir un modèle.".to_owned()
         } else if !state.routes.readable() {
             if remote {
-                "Préférences illisibles. Luna temporaire · OpenAI via Internet · quota ChatGPT."
+                "Préférences illisibles. Luna temporaire · Message et contexte récent du fil transmis à OpenAI via Internet · quota ChatGPT."
                     .to_owned()
             } else {
                 "Préférences illisibles. Choix temporaire uniquement.".to_owned()
             }
         } else if remote {
-            format!("Codex · {scope} · Effort faible — envoi à OpenAI via Internet et utilisation du quota ChatGPT à chaque message.")
+            format!("Codex · {scope} · Effort faible — message et contexte récent du fil transmis à OpenAI via Internet · quota ChatGPT.")
         } else if !available {
             format!("Ollama · Local · {scope} — {title}. Actualisez ou choisissez un autre modèle.")
         } else {
