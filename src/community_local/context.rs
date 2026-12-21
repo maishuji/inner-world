@@ -5,7 +5,7 @@ use crate::community_memory::Summary;
 #[derive(Debug)]
 pub struct ContextReply {
     pub text: String,
-    /// CLI evidence only, never parsed from model text.
+    /// Retrieval metadata only, never parsed from model text.
     pub web_sources: Option<Vec<String>>,
     pub truncated: bool,
     pub summary: Option<Summary>,

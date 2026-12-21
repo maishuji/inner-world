@@ -251,10 +251,7 @@ impl Snapshot {
                         .summary()
                         .is_some_and(|s| !s.valid_for(thread.history.len() / 2))
                     || thread.web_sources.iter().any(|(&pair, urls)| {
-                        pair == 0
-                            || pair > thread.history.len() / 2
-                            || thread.is_truncated(pair)
-                            || !valid_sources(urls)
+                        pair == 0 || pair > thread.history.len() / 2 || !valid_sources(urls)
                     })
                     || thread.history.chunks_exact(2).any(|pair| {
                         pair[0].role != Role::User
@@ -533,18 +530,19 @@ impl WorldStore {
         self.append_reply(id, user, assistant, summary, truncated, None)
     }
 
-    /// Commit the answer and its independently supplied CLI references atomically.
+    /// Commit the answer, length-limit marker and search references atomically.
     pub fn commit_web(
         &mut self,
         id: ThreadId,
         user: &str,
         assistant: &str,
         sources: Vec<String>,
+        truncated: bool,
     ) -> io::Result<()> {
-        if !valid_sources(&sources) {
+        if sources.is_empty() || !valid_sources(&sources) {
             return Err(invalid_input("invalid web references"));
         }
-        self.append_reply(id, user, assistant, None, false, Some(sources))
+        self.append_reply(id, user, assistant, None, truncated, Some(sources))
     }
 
     fn append_reply(
@@ -827,12 +825,24 @@ mod tests {
         drop(store);
         let mut store = WorldStore::open(root.path()).unwrap();
         assert!(store
-            .commit_web(id, "Q", "A", vec!["file:///bad".into()])
+            .commit_web(id, "Q", "A", vec!["file:///bad".into()], false)
             .is_err());
         store
-            .commit_web(id, "Web", "Réponse", vec!["https://example.org/a".into()])
+            .commit_web(
+                id,
+                "Web",
+                "Réponse",
+                vec!["https://example.org/a".into()],
+                false,
+            )
             .unwrap();
-        store.commit_web(id, "Autre", "Résultat", vec![]).unwrap();
+        assert!(store
+            .commit_web(id, "Autre", "Résultat", vec![], false)
+            .is_err());
+        // Pre-retrieval snapshots could contain empty reference lists.
+        store
+            .append_reply(id, "Autre", "Résultat", None, false, Some(vec![]))
+            .unwrap();
         assert_eq!(version(), 2);
         drop(store);
         let store = WorldStore::open(root.path()).unwrap();
@@ -842,6 +852,22 @@ mod tests {
         assert!(thread.web_sources(3).unwrap().is_empty());
         assert_eq!(thread.history()[3].content, "Réponse");
         let mut store = store;
+        store
+            .commit_web(
+                id,
+                "Suite",
+                "Début",
+                vec!["https://example.org/b".into()],
+                true,
+            )
+            .unwrap();
+        drop(store);
+        let mut store = WorldStore::open(root.path()).unwrap();
+        assert!(store.threads()[&id].is_truncated(4));
+        assert_eq!(
+            store.threads()[&id].web_sources(4).unwrap(),
+            ["https://example.org/b"]
+        );
         store.archive(id).unwrap();
         store.delete_archived(id).unwrap();
         assert_eq!(version(), 1);
