@@ -807,14 +807,20 @@ fn begin_message(widgets: &Rc<Widgets>, action: fn(String) -> Pending) {
             .set_text("Écrivez un message avant de l’envoyer.");
         return;
     }
-    if text.len() > MAX_USER_BYTES {
+    let size = text.len();
+    let pending = action(text);
+    let limit = if matches!(pending, Pending::Web(_)) {
+        carnet_echo::community_local::web::MAX_QUESTION_BYTES
+    } else {
+        MAX_USER_BYTES
+    };
+    if size > limit {
         widgets.status.set_text(&format!(
-            "Message trop long : maximum {} octets UTF-8. Votre texte est conservé.",
-            MAX_USER_BYTES
+            "Message trop long : maximum {limit} octets UTF-8. Votre texte est conservé."
         ));
         return;
     }
-    start_generation(widgets, action(text));
+    start_generation(widgets, pending);
 }
 
 fn begin_continuation(widgets: &Rc<Widgets>) {
@@ -2871,6 +2877,10 @@ mod tests {
         assert!(!w.web.is_sensitive());
         serve_search(&w, r#"{"results":[]}"#);
         let buffer = w.composer.buffer();
+        buffer.set_text(&"é".repeat(513));
+        w.web.emit_clicked();
+        assert!(w.session.borrow().worker.is_none());
+        assert!(w.status.text().contains("1024"));
         buffer.set_text("Question Web");
         w.web.emit_clicked();
         wait_for_worker(&w);

@@ -1285,13 +1285,18 @@ mod tests {
 
     const HTTP_TEST_TIMEOUT: Duration = Duration::from_secs(3);
 
-    fn listener() -> TcpListener {
+    pub(super) fn listener() -> TcpListener {
         let socket = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         socket.set_nonblocking(true).unwrap();
         socket
     }
 
     fn accept_request(listener: &TcpListener) -> (TcpStream, String, Value) {
+        let (connection, headers, body) = accept_body(listener);
+        (connection, headers, serde_json::from_slice(&body).unwrap())
+    }
+
+    pub(super) fn accept_body(listener: &TcpListener) -> (TcpStream, String, Vec<u8>) {
         let deadline = Instant::now() + HTTP_TEST_TIMEOUT;
         let mut connection = loop {
             match listener.accept() {
@@ -1328,7 +1333,7 @@ mod tests {
         assert!(size <= MAX_REQUEST);
         let mut body = vec![0; size];
         reader.read_exact(&mut body).unwrap();
-        (connection, headers, serde_json::from_slice(&body).unwrap())
+        (connection, headers, body)
     }
 
     fn http_exchange(
