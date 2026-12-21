@@ -70,9 +70,51 @@ pub struct Thread {
         skip_serializing_if = "BTreeSet::is_empty"
     )]
     truncated: BTreeSet<usize>,
+    #[serde(
+        default,
+        deserialize_with = "unique_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    web_sources: BTreeMap<usize, Vec<String>>,
+}
+
+// Display-only HTTPS subset. Never resolve, open or fetch a returned URL.
+pub(crate) fn reference(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    url.len() <= 384
+        && host.len() <= 253
+        && host.contains('.')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && url
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#%&=+".contains(&b))
+}
+
+fn valid_sources(urls: &[String]) -> bool {
+    urls.len() <= 5
+        && urls
+            .iter()
+            .enumerate()
+            .all(|(i, url)| reference(url) && !urls[..i].contains(url))
 }
 
 impl Thread {
+    /// A completed search can have no usable links. Ordinary replies return None.
+    pub fn web_sources(&self, pair: usize) -> Option<&[String]> {
+        self.web_sources.get(&pair).map(Vec::as_slice)
+    }
+
     /// Stable persona identifier, independent of the model.
     pub fn persona_id(&self) -> &str {
         &self.persona_id
@@ -199,6 +241,12 @@ impl Snapshot {
                     || thread
                         .summary()
                         .is_some_and(|s| !s.valid_for(thread.history.len() / 2))
+                    || thread.web_sources.iter().any(|(&pair, urls)| {
+                        pair == 0
+                            || pair > thread.history.len() / 2
+                            || thread.is_truncated(pair)
+                            || !valid_sources(urls)
+                    })
                     || thread.history.chunks_exact(2).any(|pair| {
                         pair[0].role != Role::User
                             || pair[1].role != Role::Assistant
@@ -368,6 +416,7 @@ impl WorldStore {
                 history: Vec::new(),
                 summary: None,
                 truncated: BTreeSet::new(),
+                web_sources: BTreeMap::new(),
             },
         );
         self.persist(next)?;
@@ -472,6 +521,32 @@ impl WorldStore {
         summary: Option<Summary>,
         truncated: bool,
     ) -> io::Result<()> {
+        self.append_reply(id, user, assistant, summary, truncated, None)
+    }
+
+    /// Commit the answer and its independently supplied CLI references atomically.
+    pub fn commit_web(
+        &mut self,
+        id: ThreadId,
+        user: &str,
+        assistant: &str,
+        sources: Vec<String>,
+    ) -> io::Result<()> {
+        if !valid_sources(&sources) {
+            return Err(invalid_input("invalid web references"));
+        }
+        self.append_reply(id, user, assistant, None, false, Some(sources))
+    }
+
+    fn append_reply(
+        &mut self,
+        id: ThreadId,
+        user: &str,
+        assistant: &str,
+        summary: Option<Summary>,
+        truncated: bool,
+        sources: Option<Vec<String>>,
+    ) -> io::Result<()> {
         let thread = self.writable_thread(id)?;
         if !valid_turn(user, MAX_USER_BYTES)
             || !valid_turn(assistant, MAX_ASSISTANT_BYTES)
@@ -500,6 +575,9 @@ impl WorldStore {
             role: Role::Assistant,
             content: assistant.into(),
         });
+        if let Some(sources) = sources {
+            thread.web_sources.insert(thread.history.len() / 2, sources);
+        }
         if truncated {
             thread.truncated.insert(thread.history.len() / 2);
         }
@@ -719,6 +797,30 @@ mod tests {
         assert!(store.read_appearance().is_err());
         assert!(store.write_appearance(b"{}").is_err());
         assert!(path.is_symlink());
+    }
+
+    #[test]
+    fn web_references_survive_restart_outside_prompt_history() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = WorldStore::open(root.path()).unwrap();
+        let id = store.create("kit").unwrap();
+        store.commit_pair(id, "Q", "A").unwrap();
+        drop(store);
+        let mut store = WorldStore::open(root.path()).unwrap();
+        assert!(store
+            .commit_web(id, "Q", "A", vec!["file:///bad".into()])
+            .is_err());
+        store
+            .commit_web(id, "Web", "Réponse", vec!["https://example.org/a".into()])
+            .unwrap();
+        store.commit_web(id, "Autre", "Résultat", vec![]).unwrap();
+        drop(store);
+        let store = WorldStore::open(root.path()).unwrap();
+        let thread = &store.threads()[&id];
+        assert_eq!(thread.web_sources(1), None);
+        assert_eq!(thread.web_sources(2).unwrap(), ["https://example.org/a"]);
+        assert!(thread.web_sources(3).unwrap().is_empty());
+        assert_eq!(thread.history()[3].content, "Réponse");
     }
 
     #[test]
