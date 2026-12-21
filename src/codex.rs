@@ -403,29 +403,6 @@ enum Search {
     Live,
 }
 
-// Display-only HTTPS subset. Never resolve, open or fetch a returned URL.
-fn reference(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
-        return false;
-    };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    url.len() <= 384
-        && host.len() <= 253
-        && host.contains('.')
-        && host.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-        && url
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#%&=+".contains(&b))
-}
-
 impl Search {
     fn configure(self, cmd: &mut Command) {
         cmd.args([
@@ -481,7 +458,10 @@ fn parse_mode(bytes: &[u8], search: Search) -> Result<String, String> {
                             if sources.len() == 5 {
                                 break;
                             }
-                            if let Some(url) = entry["url"].as_str().filter(|url| reference(url)) {
+                            if let Some(url) = entry["url"]
+                                .as_str()
+                                .filter(|url| crate::community_memory::reference(url))
+                            {
                                 if !sources.iter().any(|s| s == url) {
                                     sources.push(url.to_owned());
                                 }
