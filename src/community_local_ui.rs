@@ -56,6 +56,7 @@ impl Session {
 #[derive(Debug)]
 enum Pending {
     Send(String),
+    Web(String),
     Continue(String),
 }
 
@@ -77,6 +78,7 @@ struct Widgets {
     appearance: Appearance,
     composer: gtk::TextView,
     send: gtk::Button,
+    web: gtk::Button,
     continue_button: gtk::Button,
     reply_limit: gtk::DropDown,
     cancel: gtk::Button,
@@ -381,7 +383,10 @@ fn build_window(
     cancel.set_sensitive(false);
     let quit = gtk::Button::with_label("Quitter");
     quit.update_property(&[gtk::accessible::Property::Label("Quitter Carnet Echo")]);
+    let web = gtk::Button::with_label("Rechercher sur le Web");
+    web.set_tooltip_text(Some("Question seule, sans historique. Des requêtes peuvent être partagées avec des moteurs de recherche. Question et réponse enregistrées et réutilisables dans ce fil. Quota ChatGPT."));
     actions.append(&send);
+    actions.append(&web);
     actions.append(&cancel);
     actions.append(&quit);
     layout.append(&actions);
@@ -395,6 +400,7 @@ fn build_window(
         transcript_scroll,
         composer: composer.clone(),
         send: send.clone(),
+        web: web.clone(),
         continue_button: gtk::Button::with_label("Continuer la réponse"),
         reply_limit,
         cancel: cancel.clone(),
@@ -448,6 +454,14 @@ fn build_window(
         move |_| {
             if let Some(widgets) = weak.upgrade() {
                 begin_continuation(&widgets);
+            }
+        }
+    });
+    web.connect_clicked({
+        let weak = Rc::downgrade(&widgets);
+        move |_| {
+            if let Some(w) = weak.upgrade() {
+                begin_message(&w, Pending::Web);
             }
         }
     });
@@ -767,6 +781,10 @@ fn refresh_model_list(widgets: &Rc<Widgets>) {
 }
 
 fn begin_send(widgets: &Rc<Widgets>) {
+    begin_message(widgets, Pending::Send);
+}
+
+fn begin_message(widgets: &Rc<Widgets>, action: fn(String) -> Pending) {
     let buffer = widgets.composer.buffer();
     let text = buffer
         .text(&buffer.start_iter(), &buffer.end_iter(), false)
@@ -784,7 +802,7 @@ fn begin_send(widgets: &Rc<Widgets>) {
         ));
         return;
     }
-    start_generation(widgets, Pending::Send(text));
+    start_generation(widgets, action(text));
 }
 
 fn begin_continuation(widgets: &Rc<Widgets>) {
@@ -829,7 +847,8 @@ fn start_generation(widgets: &Rc<Widgets>, pending: Pending) {
     ) else {
         return;
     };
-    if matches!(pending, Pending::Send(_)) && state.history().len() / 2 >= MAX_PAIRS_PER_THREAD {
+    if !matches!(pending, Pending::Continue(_)) && state.history().len() / 2 >= MAX_PAIRS_PER_THREAD
+    {
         widgets.status.set_text(&format!(
             "Limite de {MAX_PAIRS_PER_THREAD} échanges atteinte. Commencez une nouvelle conversation."
         ));
@@ -848,6 +867,10 @@ fn start_generation(widgets: &Rc<Widgets>, pending: Pending) {
         return;
     };
 
+    let searching = matches!(pending, Pending::Web(_));
+    if searching && !matches!(route, Route::CodexLuna {}) {
+        return;
+    }
     state.generation = state.generation.wrapping_add(1);
     let request_id = state.generation;
     let previous = state.store.threads()[&thread_id].summary().cloned();
@@ -859,6 +882,7 @@ fn start_generation(widgets: &Rc<Widgets>, pending: Pending) {
     };
     let continuing = matches!(pending, Pending::Continue(_));
     let history = match &pending {
+        Pending::Web(_) => Vec::new(),
         Pending::Send(text) => {
             let mut messages = state.history().to_vec();
             messages.push(Message {
@@ -871,6 +895,7 @@ fn start_generation(widgets: &Rc<Widgets>, pending: Pending) {
     };
     let codex_turn = if matches!(route, Route::CodexLuna {}) {
         let result = match &pending {
+            Pending::Web(text) => CodexTurn::web(persona, text),
             Pending::Send(text) => CodexTurn::new(persona, state.history(), text),
             Pending::Continue(partial) => {
                 CodexTurn::continuation(persona, &history[0].content, partial)
@@ -966,9 +991,14 @@ fn start_generation(widgets: &Rc<Widgets>, pending: Pending) {
             .set_text(&format!("{} prépare la suite…", persona.name()));
     } else {
         render_view(widgets);
+        let activity = if searching {
+            "effectue une recherche Web"
+        } else {
+            "prépare une réponse"
+        };
         widgets
             .status
-            .set_text(&format!("{} prépare une réponse…", persona.name()));
+            .set_text(&format!("{} {activity}…", persona.name()));
     }
 }
 
@@ -976,7 +1006,9 @@ fn invalidate(state: &mut Session, preserve_draft: bool) {
     if let Some(worker) = state.worker.as_mut() {
         state.generation = state.generation.wrapping_add(1);
         worker.cancel.store(true, Ordering::Relaxed);
-        if let Some(Pending::Send(text)) = worker.pending.take().filter(|_| preserve_draft) {
+        if let Some(Pending::Send(text) | Pending::Web(text)) =
+            worker.pending.take().filter(|_| preserve_draft)
+        {
             state.drafts.insert(worker.thread_id, text);
         }
     }
@@ -1076,7 +1108,11 @@ fn render_view_at(widgets: &Widgets, reading_position: Option<f64>) {
         .worker
         .as_ref()
         .and_then(|worker| match worker.pending.as_ref()? {
-            Pending::Send(text) if Some(worker.thread_id) == state.active_id => Some(text.as_str()),
+            Pending::Send(text) | Pending::Web(text)
+                if Some(worker.thread_id) == state.active_id =>
+            {
+                Some(text.as_str())
+            }
             _ => None,
         });
     let draft = state.active_id.and_then(|id| state.drafts.get(&id));
@@ -1482,15 +1518,19 @@ fn save_reply(
             }
             return;
         }
-        Pending::Send(text) => text,
+        Pending::Send(text) | Pending::Web(text) => text,
     };
-    if let Err(error) = state.store.commit_reply(
-        thread_id,
-        &text,
-        &reply.text,
-        reply.summary,
-        reply.truncated,
-    ) {
+    let saved = match reply.web_sources {
+        Some(urls) => state.store.commit_web(thread_id, &text, &reply.text, urls),
+        None => state.store.commit_reply(
+            thread_id,
+            &text,
+            &reply.text,
+            reply.summary,
+            reply.truncated,
+        ),
+    };
+    if let Err(error) = saved {
         state.drafts.insert(thread_id, text);
         save_error(widgets, &error);
         return;
@@ -1556,7 +1596,7 @@ fn poll_worker(widgets: &Widgets) -> glib::ControlFlow {
             (Pending::Continue(_), Err(error)) => widgets.status.set_text(&format!(
                 "Impossible de continuer : {error} La réponse initiale est conservée."
             )),
-            (Pending::Send(text), Err(error)) => {
+            (Pending::Send(text) | Pending::Web(text), Err(error)) => {
                 state.drafts.insert(worker.thread_id, text);
                 widgets.status.set_text(&format!("Impossible d’obtenir une réponse : {error} Votre texte est conservé ; vérifiez la connexion ou choisissez un autre modèle."));
             }
@@ -1668,6 +1708,29 @@ fn render_transcript(
         );
         if message.role == Role::Assistant {
             let pair = index / 2 + 1;
+            if let Some(urls) = thread.and_then(|thread| thread.web_sources(pair)) {
+                let links = if urls.is_empty() {
+                    "Aucune référence exploitable fournie par Codex.".to_owned()
+                } else {
+                    urls.join("\n\n")
+                };
+                let label = gtk::Label::builder()
+                    .label(links)
+                    .selectable(true)
+                    .wrap(true)
+                    .wrap_mode(gtk::pango::WrapMode::Char)
+                    .xalign(0.0)
+                    .max_width_chars(60)
+                    .build();
+                let sources = gtk::Expander::builder()
+                    .label(format!(
+                        "Recherche Web · {} lien(s) non vérifié(s)",
+                        urls.len()
+                    ))
+                    .child(&label)
+                    .build();
+                card.append(&sources);
+            }
             if let Some(thread) = thread.filter(|thread| thread.is_truncated(pair)) {
                 let full = MAX_ASSISTANT_BYTES.saturating_sub(message.content.len())
                     < MIN_CONTINUATION_BYTES;
@@ -2700,6 +2763,63 @@ mod tests {
         assert_eq!(scroll.vscrollbar_policy(), gtk::PolicyType::Never);
         assert!(height(scroll.upcast_ref()) >= height(widgets.models.upcast_ref()));
         close_and_release(&app, widgets);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn web_question_is_luna_only_and_never_reuses_history_or_search_mode() {
+        let app = test_app("org.carnetecho.LunaWeb");
+        let w = build_with_engine(&app, Arc::new(FakeEngine));
+        w.session
+            .borrow_mut()
+            .store
+            .commit_pair(1, "Privé", "Secret")
+            .unwrap();
+        assert!(!w.web.is_visible());
+        w.session
+            .borrow_mut()
+            .store
+            .commit_web(
+                1,
+                "Exemple",
+                "Réponse",
+                vec!["https://example.org/ref".into()],
+            )
+            .unwrap();
+        render_view(&w);
+        assert!(
+            find_widget(w.transcript.upcast_ref(), &|e: &gtk::Expander| e
+                .label()
+                .is_some_and(|s| s.starts_with("Recherche Web")))
+            .is_some()
+        );
+        w.composer.buffer().set_text("Question publique");
+        w.web.emit_clicked();
+        assert!(w.session.borrow().worker.is_none());
+        w.models.select_row(w.models.row_at_index(1).as_ref());
+        selection_warning(&app).response(gtk::ResponseType::Accept);
+        assert!(w.web.is_visible() && w.web.is_sensitive());
+        w.web.emit_clicked();
+        assert!(!w.web.is_sensitive());
+        wait_for_worker(&w);
+        {
+            let state = w.session.borrow();
+            let text = &state.history()[5].content;
+            assert!(text.contains("recherche Web") && text.contains("Question publique"));
+            assert!(!text.contains("Privé") && !text.contains("Secret"));
+        }
+        w.composer.buffer().set_text("Suite normale");
+        w.send.emit_clicked();
+        wait_for_worker(&w);
+        assert!(!w.session.borrow().history()[7]
+            .content
+            .contains("example.org/ref"));
+        assert!(w.session.borrow().history()[7]
+            .content
+            .contains("Message actuel : Suite normale"));
+        w.models.select_row(w.models.row_at_index(0).as_ref());
+        assert!(!w.web.is_visible());
+        close_and_release(&app, w);
     }
 
     #[test]
