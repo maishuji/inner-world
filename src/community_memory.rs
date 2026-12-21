@@ -9,6 +9,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 
 const VERSION: u32 = 1;
+const WEB_VERSION: u32 = 2;
 const STAGING_PREFIX: &str = ".world-staging-";
 const STAGING_SUFFIX: &str = ".tmp";
 const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
@@ -217,8 +218,16 @@ impl Snapshot {
         bounded.flush()
     }
 
+    fn required_version(&self) -> u32 {
+        if self.threads.values().any(|t| !t.web_sources.is_empty()) {
+            WEB_VERSION
+        } else {
+            VERSION
+        }
+    }
+
     fn validate(&self) -> io::Result<()> {
-        if self.version != VERSION {
+        if self.version != self.required_version() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unknown Community snapshot version",
@@ -677,7 +686,8 @@ impl WorldStore {
         Ok(())
     }
 
-    fn persist(&mut self, next: Snapshot) -> io::Result<()> {
+    fn persist(&mut self, mut next: Snapshot) -> io::Result<()> {
+        next.version = next.required_version();
         let mut temp = tempfile::Builder::new()
             .prefix(STAGING_PREFIX)
             .suffix(STAGING_SUFFIX)
@@ -805,6 +815,15 @@ mod tests {
         let mut store = WorldStore::open(root.path()).unwrap();
         let id = store.create("kit").unwrap();
         store.commit_pair(id, "Q", "A").unwrap();
+        let version = || {
+            serde_json::from_slice::<serde_json::Value>(
+                &fs::read(root.path().join("community/world.json")).unwrap(),
+            )
+            .unwrap()["version"]
+                .as_u64()
+                .unwrap()
+        };
+        assert_eq!(version(), 1);
         drop(store);
         let mut store = WorldStore::open(root.path()).unwrap();
         assert!(store
@@ -814,6 +833,7 @@ mod tests {
             .commit_web(id, "Web", "Réponse", vec!["https://example.org/a".into()])
             .unwrap();
         store.commit_web(id, "Autre", "Résultat", vec![]).unwrap();
+        assert_eq!(version(), 2);
         drop(store);
         let store = WorldStore::open(root.path()).unwrap();
         let thread = &store.threads()[&id];
@@ -821,6 +841,10 @@ mod tests {
         assert_eq!(thread.web_sources(2).unwrap(), ["https://example.org/a"]);
         assert!(thread.web_sources(3).unwrap().is_empty());
         assert_eq!(thread.history()[3].content, "Réponse");
+        let mut store = store;
+        store.archive(id).unwrap();
+        store.delete_archived(id).unwrap();
+        assert_eq!(version(), 1);
     }
 
     #[test]
