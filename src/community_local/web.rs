@@ -2,6 +2,9 @@
 use super::{check_cancel, curl_command, run_http, AtomicBool, Duration, Instant, MAX_USER_BYTES};
 use serde_json::Value;
 
+/// Maximum UTF-8 bytes disclosed in one search question.
+pub const MAX_QUESTION_BYTES: usize = 1024;
+
 const EMPTY: &str = "Aucun extrait Web exploitable. Aucun message envoyé au modèle.";
 const UNAVAILABLE: &str =
     "Recherche indisponible. Vérifiez SearXNG et le format JSON. Aucun message envoyé au modèle.";
@@ -15,7 +18,11 @@ pub struct Research {
 /// Send a single form POST to the user's loopback SearXNG instance.
 pub fn search(port: u16, question: &str, cancel: &AtomicBool) -> Result<Research, String> {
     check_cancel(cancel)?;
-    if port == 0 || question.trim().is_empty() || question.len() > 1024 || question.contains('\0') {
+    if port == 0
+        || question.trim().is_empty()
+        || question.len() > MAX_QUESTION_BYTES
+        || question.contains('\0')
+    {
         return Err("Question Web invalide (maximum 1 024 octets UTF-8).".into());
     }
     let mut cmd = curl_command(&format!("http://127.0.0.1:{port}/search"), false, "15");
@@ -44,15 +51,33 @@ fn parse(question: &str, bytes: &[u8]) -> Result<Research, String> {
         if !crate::community_memory::reference(url) || sources.iter().any(|s| s == url) {
             continue;
         }
-        let snippet: String = content.trim().chars().take(500).collect();
+        let prefix = format!("[{}] ", sources.len() + 1);
+        // Reserve two JSON quotes and the newline. Count escaping before adding
+        // each character so the last excerpt stays valid UTF-8 and valid JSON.
+        let mut remaining = MAX_USER_BYTES.saturating_sub(prompt.len() + prefix.len() + 3);
+        let snippet: String = content
+            .trim()
+            .chars()
+            .take(500)
+            .take_while(|c| {
+                let cost = match *c {
+                    '"' | '\\' => 2,
+                    '\x00'..='\x1f' => 6,
+                    _ => c.len_utf8(),
+                };
+                if cost > remaining {
+                    return false;
+                }
+                remaining -= cost;
+                true
+            })
+            .collect();
         if snippet.is_empty() {
             continue;
         }
-        let line = format!("[{}] {}\n", sources.len() + 1, Value::String(snippet));
-        if prompt.len() + line.len() > MAX_USER_BYTES {
-            continue;
-        }
-        prompt.push_str(&line);
+        prompt.push_str(&prefix);
+        prompt.push_str(&Value::String(snippet).to_string());
+        prompt.push('\n');
         sources.push(url.to_owned());
         if sources.len() == 5 {
             break;
@@ -66,12 +91,9 @@ fn parse(question: &str, bytes: &[u8]) -> Result<Research, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{accept_body, listener};
     use super::*;
-    use std::{
-        io::{BufRead, BufReader, Read, Write},
-        net::TcpListener,
-        thread,
-    };
+    use std::{io::Write, thread};
 
     #[test]
     fn reject_missing_evidence_and_cancel_before_transport() {
@@ -93,33 +115,16 @@ mod tests {
         )
         .unwrap();
         assert!(result.prompt.len() <= MAX_USER_BYTES);
-        assert_eq!(result.sources.len(), 1);
+        assert_eq!(result.sources.len(), 2);
     }
 
     #[test]
     fn post_only_the_question_and_keep_links_out_of_the_prompt() {
-        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = listener();
         let port = server.local_addr().unwrap().port();
         let worker = thread::spawn(move || {
-            let (mut client, _) = server.accept().unwrap();
-            let mut reader = BufReader::new(&client);
-            let mut headers = Vec::new();
-            for line in reader.by_ref().lines() {
-                let line = line.unwrap();
-                if line.is_empty() {
-                    break;
-                }
-                headers.push(line);
-            }
-            assert_eq!(headers[0], "POST /search HTTP/1.1");
-            let size = headers
-                .iter()
-                .find_map(|s| s.strip_prefix("Content-Length: "))
-                .unwrap()
-                .parse()
-                .unwrap();
-            let mut body = vec![0; size];
-            reader.read_exact(&mut body).unwrap();
+            let (mut client, headers, body) = accept_body(&server);
+            assert!(headers.starts_with("POST /search HTTP/1.1\r\n"));
             let data = r#"{"results":[{"url":"file:///bad","content":"ignored"},{"url":"https://example.org/a","content":"Extrait"},{"url":"https://example.org/a","content":"double"},{"url":"https://example.org/b"}]}"#;
             write!(client, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{data}").unwrap();
             String::from_utf8(body).unwrap()
