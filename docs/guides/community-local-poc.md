@@ -27,13 +27,13 @@ No directory argument is accepted. Launching without arguments still opens the L
 5. Both active and archived lists show `name · thread ID` (for example, `Kit · 2`). Active threads and completed exchanges survive restart. Use **Archives** to read, restore, or permanently delete archived threads. Threads with unknown persona IDs are read-only.
 6. Hover over the selected persona’s name for a preview. Use the information icon (**À propos de Rook** or **À propos de Kit**) to view or block that persona, or the gear icon (**Paramètres**) to unblock a listed persona. Blocking keeps history readable and cancels an affected pending reply; unblocking does not resend it.
 
-Each thread is one-on-one. Rook and Kit never share messages, drafts or summaries across threads. There are no group chats, automatic introductions, opening messages, background follow-ups, notifications or obligations to return. Only **Envoyer** and **Continuer la réponse** start generation.
+Each thread is one-on-one. Rook and Kit never share messages, drafts or summaries across threads. There are no group chats, automatic introductions, opening messages, background follow-ups, notifications or obligations to return. Generation requires an explicit send, continuation or [Web question](#ask-a-web-question).
 
 ## Reply length and continuation
 
 For Ollama, under **Paramètres → Longueur maximale des réponses**, choose **Courte** (512 tokens), **Normale** (1,024), **Détaillée** (2,048) or **Étendue** (4,096). Each window starts at **Détaillée**. The choice lasts only for that session and sets a maximum per generation, not a target. Reserving more tokens for a reply leaves less room for conversation history. Each summary has its own **512-token** limit regardless of this setting.
 
-If Ollama reports a length stop (`done_reason: length`), the app marks the saved reply as interrupted. **Voir la suite ↓** only scrolls. To generate more text, choose **Continuer la réponse** on the latest reply in the active thread. Older replies cannot be continued, even if marked. The latest reply must still be outside the saved summary and below the size cap.
+If Ollama reports a length stop (`done_reason: length`), the app marks the saved reply as interrupted. **Voir la suite ↓** only scrolls. To generate more text, choose **Continuer la réponse** on the latest reply in the active thread. Older replies and truncated Web answers cannot be continued, even if marked. The latest reply must still be outside the saved summary and below the size cap.
 
 Each click asks the **currently selected model** (which may differ from the original one) to resume. It receives the original question, as much of the end of the reply as fits, and a continuation instruction, not earlier exchanges, the thread summary or your draft. A successful continuation extends the same reply without adding a user turn. If it stops at the token limit again, you can explicitly continue again. Nothing continues automatically.
 
@@ -49,13 +49,26 @@ A normal message can include the persona instructions, your new message, and up 
 
 Luna uses low reasoning effort and requests at most 120 words; the Ollama reply-length control does not apply. If a request fails, check your login, connection, quota and model access. Choose Ollama to work offline. There is no automatic retry, model substitution or API-key fallback. Cancelling an in-flight request cannot retract data already sent or recover quota. Local deletion does not erase provider-side records. The owner previously reported success with the standalone Luna test; no live in-thread request has been verified.
 
-## Ask Luna a web question
+## Ask a Web question
 
-With Luna selected, type a self-contained public question and choose **Rechercher sur le Web**. For example, “Quelle est la dernière version stable de Rust ?” This action sends the question and short persona instructions to OpenAI, not earlier exchanges, summaries or Library notes. Search queries may reach third parties. One action can use multiple searches and consume subscription quota. **Envoyer** and Enter keep their normal behavior. Search is not a saved preference.
+Search is off by default. **Use only public questions.** Even with local Ollama, SearXNG may forward one query to several external search engines. Cancellation cannot retract it.
 
-Expand **Recherche Web** under the answer to inspect up to five non-clickable HTTPS links returned by Codex. These are search results, not verified citations. The model can also write links in its own text. If no completed search returns a usable HTTPS reference, the app discards the answer and keeps your draft. **Annuler** cannot undo an external request.
+1. Run a trusted SearXNG instance on `127.0.0.1:8080`. In its `settings.yml`, add `json` to the existing `search.formats` list (for example, `formats: [html, json]` under `search:`). Restart SearXNG after changing the settings. The app does not start it.
+2. Launch Community from the repository root:
 
-The local thread stores the question, answer and reference list. Later ordinary messages can reuse the question and answer, including any links in the prose, but not the separate reference list. **Before downgrading:** older builds cannot read a snapshot containing Web entries. Keep a backup from before your first search. Synthetic tests pass, but two live Luna attempts did not confirm a search. A normal answer without a search event is discarded, not presented as a Web result.
+   ```sh
+   CARNET_ECHO_SEARXNG_PORT=8080 cargo run --locked -- --community-local
+   ```
+
+3. [Choose a model](#choose-a-model). Type a self-contained question of at most **1,024 UTF-8 bytes**, then choose **Rechercher sur le Web**. Starting the app, selecting a model, **Envoyer**, Enter and continuation never trigger a search.
+
+Only the question goes to SearXNG, not history, summaries, persona instructions or Library notes. If retrieval fails or yields no usable snippets, the app keeps your draft and skips inference. Otherwise the selected model receives persona instructions, the question and snippets without thread history. [Luna](#choose-luna) sends that prompt to OpenAI and may consume subscription quota.
+
+Expand **Recherche Web** to inspect up to five HTTPS references. Snippets are untrusted and may contain misleading instructions. Neither the links nor the answer prove a claim. Check the original sources yourself.
+
+The thread saves the question, answer and references, not the snippets themselves. Text the model repeats in its answer can persist and enter later conversation context; the separate reference list cannot. A truncated Web answer cannot be continued. Ask a new Web question to search again.
+
+**Before downgrading:** keep a backup from before your first saved Web exchange. Older builds cannot read snapshots with Web entries. The [SearXNG route](../architecture/community-models.md#one-shot-web-search) has not been verified live.
 
 ## Appearance and accessibility
 
@@ -78,7 +91,7 @@ Both custom palettes preserve native controls, keyboard navigation and the deskt
 
 In an active, unblocked thread, open the model picker beside the persona’s name. The panel identifies the current choice as **Par défaut**, **Préféré** or **Cette conversation**. Select **Actualiser les modèles** to query the local Ollama inventory. Opening the panel does not contact a provider. Before a refresh, the list contains the initial local default and saved Ollama choices, not a verified inventory.
 
-1. Select a row to change the model for sends and continuations in this thread only. Switching away and back retains that choice until you close Community.
+1. Select a row to change the model for sends, Web answers and continuations in this thread only. Switching away and back retains that choice until you close Community.
 2. To keep it for future sessions and other threads with the same persona, choose **Définir comme modèle préféré de Rook** (or **Kit**). This clears the current override, not overrides in other threads.
 3. Choose **Utiliser le modèle préféré** to discard a temporary choice. With no saved preference this restores `qwen2.5:14b`.
 
@@ -90,7 +103,7 @@ The app lists installed GGUF candidates only on explicit refresh and checks loca
 
 ## What is sent and kept
 
-For Ollama, model inventory (`/api/tags`) and inspection (`/api/show`) send no conversation text. Chat goes directly to **`http://127.0.0.1:11434/api/chat`**, bypassing HTTP proxy settings and curl configuration. The reply request contains the selected persona’s French instructions, the model name, a bounded context from the active thread, and the message you explicitly send. The Ollama path has no tools, Library excerpts, filesystem browsing, credentials, remote connectors, automatic retries or provider fallback.
+For Ollama, model inventory (`/api/tags`) and inspection (`/api/show`) send no conversation text. Chat goes directly to **`http://127.0.0.1:11434/api/chat`**, bypassing HTTP proxy settings and curl configuration. An ordinary reply request contains the selected persona’s French instructions, the model name, a bounded context from the active thread, and the message you explicitly send. The Ollama path has no tools, Library excerpts, filesystem browsing, credentials, remote connectors, automatic retries or provider fallback.
 
 ### How long conversations work
 
