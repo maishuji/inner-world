@@ -168,7 +168,7 @@ fn build_window(
     layout.append(&heading_bar);
 
     let disclosure = gtk::Label::new(Some(
-        "Persona artificielle · Échanges enregistrés sur cet appareil. Brouillons non enregistrés. Aucun accès à la Library. Ollama : traitement local. Luna : envoi à OpenAI via Internet · quota ChatGPT.",
+        "Persona artificielle · Échanges enregistrés sur cet appareil. Brouillons non enregistrés. Aucun accès à la Library. Ollama : traitement local. Luna : message et jusqu’à trois échanges récents, même locaux, envoyés à OpenAI via Internet · quota ChatGPT.",
     ));
     disclosure.set_wrap(true);
     disclosure.set_xalign(0.0);
@@ -2743,6 +2743,12 @@ mod tests {
             .windows()
             .iter()
             .all(|window| !window.is::<gtk::Dialog>()));
+        assert!(find_widget(
+            w.composer.root().unwrap().upcast_ref(),
+            &|label: &gtk::Label| label.is_visible()
+                && label.text().contains("échanges récents, même locaux")
+        )
+        .is_some());
         close_and_release(&app, w);
     }
     fn selection_warning(app: &gtk::Application) -> gtk::Dialog {
