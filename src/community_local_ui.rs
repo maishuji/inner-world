@@ -1528,7 +1528,9 @@ fn save_reply(
         Pending::Send(text) | Pending::Web(text) => text,
     };
     let saved = match reply.web_sources {
-        Some(urls) => state.store.commit_web(thread_id, &text, &reply.text, urls),
+        Some(urls) => state
+            .store
+            .commit_web(thread_id, &text, &reply.text, urls, reply.truncated),
         None => state.store.commit_reply(
             thread_id,
             &text,
@@ -2821,6 +2823,7 @@ mod tests {
                 "Exemple",
                 "Réponse",
                 vec!["https://example.org/ref".into()],
+                false,
             )
             .unwrap();
         render_view(&w);
