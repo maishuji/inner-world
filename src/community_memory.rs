@@ -232,7 +232,14 @@ pub struct WorldStore {
     dir: PathBuf,
     owner: u32,
     state: Snapshot,
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for WorldStore {
+    fn drop(&mut self) {
+        // A concurrent child may still hold the same file description until exec.
+        let _ = self.lock.unlock();
+    }
 }
 
 impl WorldStore {
@@ -328,7 +335,7 @@ impl WorldStore {
             dir,
             owner,
             state,
-            _lock: lock,
+            lock,
         })
     }
 
@@ -711,6 +718,24 @@ mod tests {
         assert!(store.read_appearance().is_err());
         assert!(store.write_appearance(b"{}").is_err());
         assert!(path.is_symlink());
+    }
+
+    #[test]
+    fn dropping_store_releases_lock_even_with_inherited_descriptor() {
+        let root = tempfile::tempdir().unwrap();
+        let store = WorldStore::open(root.path()).unwrap();
+        // A concurrent fork retains the open file description until exec.
+        let inherited = store.lock.try_clone().unwrap();
+        assert!(
+            matches!(WorldStore::open(root.path()), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        drop(store);
+        let reopened = WorldStore::open(root.path()).unwrap();
+        drop(inherited);
+        assert!(
+            matches!(WorldStore::open(root.path()), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        drop(reopened);
     }
 
     #[test]
