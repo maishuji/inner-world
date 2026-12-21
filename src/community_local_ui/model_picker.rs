@@ -204,6 +204,7 @@ impl Picker {
         self.menu
             .update_property(&[gtk::accessible::Property::Description(&detail)]);
         w.web.set_visible(remote);
+        w.web_notice.set_visible(remote);
         w.web.set_sensitive(remote && writable && available);
         w.models.set_sensitive(writable);
         w.reply_limit
