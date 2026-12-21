@@ -203,9 +203,17 @@ impl Picker {
             .set_tooltip_text(Some(&format!("{title}\n{detail}")));
         self.menu
             .update_property(&[gtk::accessible::Property::Description(&detail)]);
-        w.web.set_visible(remote);
-        w.web_notice.set_visible(remote);
-        w.web.set_sensitive(remote && writable && available);
+        w.web.set_visible(persona.is_some());
+        w.web_notice.set_visible(persona.is_some());
+        let configured = w.search_port.get().is_some();
+        w.web.set_sensitive(configured && writable && available);
+        w.web_notice.set_text(if !configured {
+            "Web : question seule · Recherche désactivée. Configurez CARNET_ECHO_SEARXNG_PORT pour utiliser SearXNG local."
+        } else if remote {
+            "Web : question seule transmise via SearXNG aux moteurs externes. Question et extraits envoyés à OpenAI (quota ChatGPT). Échange conservé et réutilisable dans ce fil."
+        } else {
+            "Web : question seule transmise via SearXNG aux moteurs externes. Extraits traités par Ollama. Échange conservé et réutilisable dans ce fil."
+        });
         w.models.set_sensitive(writable);
         w.reply_limit
             .set_sensitive(!remote && state.worker.is_none() && !state.closed);
