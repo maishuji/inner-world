@@ -247,6 +247,7 @@ impl CodexTurn {
         };
         Ok(crate::community_local::ContextReply {
             text,
+            web_sources: None,
             summary: None,
             truncated: false,
             omitted: self.omitted,
@@ -276,7 +277,9 @@ impl CodexTurn {
             }
         })?;
         let text = self.dispatch(cmd, cancel).map_err(|_| if self.search == Search::Live { "Recherche Web non confirmée. Vérifiez la connexion, le quota et la disponibilité de la recherche. Aucun nouvel essai automatique.".to_owned() } else { "Échec de Codex. Vérifiez la connexion, le quota et la disponibilité de Luna. Aucun nouvel essai automatique.".to_owned() })?;
-        self.reply(text, partial)
+        let mut reply = self.reply(text.answer, partial)?;
+        reply.web_sources = text.sources;
+        Ok(reply)
     }
 
     fn configure(cmd: &mut Command) {
@@ -289,7 +292,7 @@ impl CodexTurn {
         ]);
     }
 
-    fn dispatch(&self, mut cmd: Command, cancel: &AtomicBool) -> Result<String, String> {
+    fn dispatch(&self, mut cmd: Command, cancel: &AtomicBool) -> Result<Output, String> {
         Self::configure(&mut cmd);
         let text = run_text(
             cmd,
@@ -298,7 +301,7 @@ impl CodexTurn {
             Duration::from_secs(60),
             self.search,
         )?;
-        if text.trim().is_empty() || text.len() > 4096 || text.contains('\0') {
+        if text.answer.trim().is_empty() || text.answer.len() > 4096 || text.answer.contains('\0') {
             return Err(INVALID.into());
         }
         Ok(text)
@@ -312,7 +315,7 @@ fn run(
     timeout: Duration,
 ) -> Result<Vec<String>, String> {
     let text = run_text(cmd, input, cancel, timeout, Search::Disabled)?;
-    parse_labels(&text)
+    parse_labels(&text.answer)
 }
 
 // Nonblocking parent endpoints keep both directions under the same deadline,
@@ -323,7 +326,7 @@ fn run_text(
     cancel: &AtomicBool,
     timeout: Duration,
     search: Search,
-) -> Result<String, String> {
+) -> Result<Output, String> {
     let deadline = Instant::now() + timeout;
     let pair = || -> io::Result<_> {
         let (parent, child) = UnixStream::pair()?;
@@ -415,7 +418,13 @@ impl Search {
     }
 }
 
-fn parse_mode(bytes: &[u8], search: Search) -> Result<String, String> {
+#[derive(Debug)]
+struct Output {
+    answer: String,
+    sources: Option<Vec<String>>,
+}
+
+fn parse_mode(bytes: &[u8], search: Search) -> Result<Output, String> {
     let mut searched = false;
     let mut sources = Vec::new();
     let mut message = None;
@@ -482,22 +491,14 @@ fn parse_mode(bytes: &[u8], search: Search) -> Result<String, String> {
     if !completed {
         return Err(INVALID.into());
     }
-    let mut answer = message.ok_or(INVALID)?;
-    if search == Search::Live {
-        if !searched || answer.trim().is_empty() {
-            return Err(INVALID.into());
-        }
-        if sources.is_empty() {
-            answer.push_str("\n\nRecherche Web · Aucune référence exploitable fournie par Codex.");
-        } else {
-            answer.push_str("\n\nRecherche Web · Liens renvoyés par Codex (non vérifiés) :");
-            for url in sources {
-                answer.push_str("\n\n");
-                answer.push_str(&url);
-            }
-        }
+    let answer = message.ok_or(INVALID)?;
+    if search == Search::Live && (!searched || answer.trim().is_empty()) {
+        return Err(INVALID.into());
     }
-    Ok(answer)
+    Ok(Output {
+        answer,
+        sources: searched.then_some(sources),
+    })
 }
 
 fn parse_labels(message: &str) -> Result<Vec<String>, String> {
@@ -528,8 +529,9 @@ mod tests {
     fn persona_turn_accepts_plain_text_without_relaxing_library_validation() {
         let events = b"{\"type\":\"turn.started\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Bonjour\"}}\n{\"type\":\"turn.completed\"}\n";
         let text = parse_mode(events, Search::Disabled).unwrap();
-        assert_eq!(text, "Bonjour");
-        assert!(parse_labels(&text).is_err());
+        assert_eq!(text.answer, "Bonjour");
+        assert!(text.sources.is_none());
+        assert!(parse_labels(&text.answer).is_err());
     }
 
     #[test]
@@ -558,7 +560,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let mut cmd = fake("cat >prompt; printf '%s\\n' '{\"type\":\"turn.started\"}' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Bonjour\"}}' '{\"type\":\"turn.completed\"}'");
             cmd.current_dir(dir.path());
-            assert_eq!(trial.dispatch(cmd, &cancel).unwrap(), "Bonjour");
+            assert_eq!(trial.dispatch(cmd, &cancel).unwrap().answer, "Bonjour");
             assert_eq!(
                 std::fs::read_to_string(dir.path().join("prompt")).unwrap(),
                 preview
@@ -650,12 +652,13 @@ mod tests {
         );
         assert!(parse_mode(data.as_bytes(), Search::Disabled).is_err());
         let text = parse_mode(data.as_bytes(), Search::Live).unwrap();
-        assert_eq!(text.matches("https://example.org/a").count(), 1);
-        assert!(!text.contains("evil") && !text.contains("bad") && !text.contains("forge"));
+        assert_eq!(text.answer, "Réponse sans liens");
+        assert_eq!(text.sources.unwrap(), ["https://example.org/a"]);
         let none = events(Value::Null);
-        assert!(parse_mode(none.as_bytes(), Search::Live)
-            .unwrap()
-            .contains("Aucune référence"));
+        assert_eq!(
+            parse_mode(none.as_bytes(), Search::Live).unwrap().sources,
+            Some(Vec::new())
+        );
         assert!(parse_mode(
             none.replace("web_search", "reasoning").as_bytes(),
             Search::Live
