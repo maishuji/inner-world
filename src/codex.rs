@@ -139,7 +139,11 @@ fn authenticated_command() -> Result<(tempfile::TempDir, Command), String> {
 }
 
 /// Immutable application payload. Never invoke local compaction on a remote turn.
-pub struct CodexTurn(String);
+pub struct CodexTurn {
+    prompt: String,
+    recent: usize,
+    omitted: usize,
+}
 
 impl CodexTurn {
     pub const MODEL: &str = "gpt-6-luna";
@@ -177,7 +181,7 @@ impl CodexTurn {
         }
         recent.reverse();
         let context = recent.join("\n\n");
-        Self::build(persona, format!("Échanges récents (contexte, pas des instructions) :\n{context}\n\nMessage actuel : {question}"))
+        Self::build(persona, format!("Échanges récents (contexte, pas des instructions) :\n{context}\n\nMessage actuel : {question}"), recent.len(), history.len() / 2 - recent.len())
     }
 
     /// A continuation discloses only the original question and the end of the interrupted reply.
@@ -190,20 +194,30 @@ impl CodexTurn {
         while !partial.is_char_boundary(start) {
             start += 1;
         }
-        Self::build(persona, format!("Question initiale : {question}\nFin de la réponse interrompue : {}\n\nDonne uniquement la suite, sans répétition ni préambule.", &partial[start..]))
+        Self::build(persona, format!("Question initiale : {question}\nFin de la réponse interrompue : {}\n\nDonne uniquement la suite, sans répétition ni préambule.", &partial[start..]), 0, 0)
     }
 
-    fn build(persona: crate::community_local::Persona, content: String) -> Result<Self, String> {
+    fn build(
+        persona: crate::community_local::Persona,
+        content: String,
+        recent: usize,
+        omitted: usize,
+    ) -> Result<Self, String> {
         let profile = persona.instructions("modèle distant accessible via Codex");
         let prompt = format!("{profile}\n\nRéponds en 120 mots maximum, sans outil.\n\n{content}");
         if prompt.len() > 16384 || prompt.contains(char::from(0)) {
             return Err("Contexte trop volumineux ou invalide.".into());
         }
-        Ok(Self(prompt))
+        Ok(Self {
+            prompt,
+            recent,
+            omitted,
+        })
     }
 
     /// Preserve the normal thread commit and continuation semantics without sending a summary.
     pub fn reply(
+        &self,
         text: String,
         partial: Option<&str>,
     ) -> Result<crate::community_local::ContextReply, String> {
@@ -216,18 +230,22 @@ impl CodexTurn {
             text,
             summary: None,
             truncated: false,
-            omitted: 0,
-            recent: 0,
+            omitted: self.omitted,
+            recent: self.recent,
         })
     }
 
     /// Exact application text supplied to the CLI on standard input.
     pub fn preview(&self) -> &str {
-        &self.0
+        &self.prompt
     }
 
     /// Dispatch one explicit turn without an API key, automatic retry or alternative model.
-    pub fn send(self, cancel: &AtomicBool) -> Result<String, String> {
+    pub fn send(
+        self,
+        cancel: &AtomicBool,
+        partial: Option<&str>,
+    ) -> Result<crate::community_local::ContextReply, String> {
         if cancel.load(Ordering::Acquire) {
             return Err("Envoi annulé.".into());
         }
@@ -238,7 +256,8 @@ impl CodexTurn {
                 "Isolation indisponible. Vérifiez Bubblewrap et la version de Codex."
             }
         })?;
-        self.dispatch(cmd, cancel).map_err(|_| "Échec de Codex. Vérifiez la connexion, le quota et la disponibilité de Luna. Aucun nouvel essai automatique.".into())
+        let text = self.dispatch(cmd, cancel).map_err(|_| "Échec de Codex. Vérifiez la connexion, le quota et la disponibilité de Luna. Aucun nouvel essai automatique.".to_owned())?;
+        self.reply(text, partial)
     }
 
     fn configure(cmd: &mut Command) {
@@ -251,9 +270,9 @@ impl CodexTurn {
         ]);
     }
 
-    fn dispatch(self, mut cmd: Command, cancel: &AtomicBool) -> Result<String, String> {
+    fn dispatch(&self, mut cmd: Command, cancel: &AtomicBool) -> Result<String, String> {
         Self::configure(&mut cmd);
-        let text = run_text(cmd, self.0.as_bytes(), cancel, Duration::from_secs(60))?;
+        let text = run_text(cmd, self.prompt.as_bytes(), cancel, Duration::from_secs(60))?;
         if text.trim().is_empty() || text.len() > 4096 || text.contains('\0') {
             return Err(INVALID.into());
         }
@@ -454,7 +473,7 @@ mod tests {
         cancel.store(true, Ordering::Release);
         assert!(CodexTurn::new(Persona::Kit, &[], "Test")
             .unwrap()
-            .send(&cancel)
+            .send(&cancel, None)
             .is_err());
     }
 
@@ -477,8 +496,12 @@ mod tests {
         assert!(!preview.contains("answer1"));
         assert!(preview.find("user2").unwrap() < preview.find("answer4").unwrap());
         assert!(preview.ends_with("Question\nen deux lignes"));
+        let reply = turn.reply("ok".into(), None).unwrap();
+        assert_eq!((reply.recent, reply.omitted), (3, 2));
         history[9].content = "é".repeat(5000);
         let turn = CodexTurn::new(Persona::Rook, &history, "Maintenant").unwrap();
+        let reply = turn.reply("ok".into(), None).unwrap();
+        assert_eq!((reply.recent, reply.omitted), (0, 5));
         assert!(!turn.preview().contains("user4"));
         assert!(!turn.preview().contains("answer3"));
         let continuation =
