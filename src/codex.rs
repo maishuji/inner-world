@@ -371,11 +371,53 @@ fn run_text(
     result
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Search {
+    Disabled,
+    Live,
+}
+
+// Display-only HTTPS subset. Never resolve, open or fetch a returned URL.
+fn reference(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    url.len() <= 384
+        && host.len() <= 253
+        && host.contains('.')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && url
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#%&=+".contains(&b))
+}
+
 fn parse(bytes: &[u8]) -> Result<String, String> {
+    parse_mode(bytes, Search::Disabled)
+}
+
+fn parse_mode(bytes: &[u8], search: Search) -> Result<String, String> {
+    let mut searched = false;
+    let mut sources = Vec::new();
     let mut message = None;
     let mut completed = false;
     let mut started = false;
-    for line in std::str::from_utf8(bytes).map_err(|_| INVALID)?.lines() {
+    for (index, line) in std::str::from_utf8(bytes)
+        .map_err(|_| INVALID)?
+        .lines()
+        .enumerate()
+    {
+        if search == Search::Live && index >= 256 {
+            return Err(INVALID.into());
+        }
         let e: Value = serde_json::from_str(line).map_err(|_| INVALID)?;
         if completed {
             return Err(INVALID.into());
@@ -388,6 +430,31 @@ fn parse(bytes: &[u8]) -> Result<String, String> {
                 // The pinned CLI emits startup diagnostics before the turn.
                 Some("error") if !started => (),
                 Some("reasoning") => (),
+                Some("web_search") if started && search == Search::Live => {
+                    if e["type"] != "item.completed" {
+                        continue;
+                    }
+                    let item = &e["item"];
+                    match item["action"]["type"].as_str() {
+                        Some("search") => searched = true,
+                        Some("open_page" | "find_in_page") => (),
+                        _ => return Err(INVALID.into()),
+                    }
+                    // A message preceding a tool call is progress, not the final answer.
+                    message = None;
+                    if let Some(results) = item["results"].as_array() {
+                        for entry in results {
+                            if sources.len() == 5 {
+                                break;
+                            }
+                            if let Some(url) = entry["url"].as_str().filter(|url| reference(url)) {
+                                if !sources.iter().any(|s| s == url) {
+                                    sources.push(url.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
                 Some("agent_message") => {
                     if e["type"] == "item.completed" {
                         message = Some(e["item"]["text"].as_str().ok_or(INVALID)?.to_owned());
@@ -401,7 +468,22 @@ fn parse(bytes: &[u8]) -> Result<String, String> {
     if !completed {
         return Err(INVALID.into());
     }
-    message.ok_or_else(|| INVALID.into())
+    let mut answer = message.ok_or(INVALID)?;
+    if search == Search::Live {
+        if !searched || answer.trim().is_empty() {
+            return Err(INVALID.into());
+        }
+        if sources.is_empty() {
+            answer.push_str("\n\nRecherche Web · Aucune référence exploitable fournie par Codex.");
+        } else {
+            answer.push_str("\n\nRecherche Web · Liens renvoyés par Codex (non vérifiés) :");
+            for url in sources {
+                answer.push_str("\n\n");
+                answer.push_str(&url);
+            }
+        }
+    }
+    Ok(answer)
 }
 
 fn parse_labels(message: &str) -> Result<Vec<String>, String> {
@@ -507,6 +589,40 @@ mod tests {
         let continuation =
             CodexTurn::continuation(Persona::Kit, "Question", &"猫".repeat(4500)).unwrap();
         assert_eq!(continuation.preview().matches('猫').count(), 8192 / 3);
+    }
+
+    #[test]
+    fn web_evidence_requires_a_completed_search_and_never_uses_model_links() {
+        let events = |results: Value| {
+            format!(
+                "{}\n{}\n{}\n{}",
+                json!({"type":"turn.started"}),
+                json!({"type":"item.completed","item":{"type":"web_search","action":{"type":"search"},"results":results}}),
+                json!({"type":"item.completed","item":{"type":"agent_message","text":"Réponse sans liens"}}),
+                json!({"type":"turn.completed"})
+            )
+        };
+        let data = events(
+            json!([{"url":"https://example.org/a"},{"url":"https://example.org/a"},{"url":"https://evil@host.test/"},{"url":"javascript:bad"},{"url":"https://test.org/\nforge"}]),
+        );
+        assert!(parse(data.as_bytes()).is_err());
+        let text = parse_mode(data.as_bytes(), Search::Live).unwrap();
+        assert_eq!(text.matches("https://example.org/a").count(), 1);
+        assert!(!text.contains("evil") && !text.contains("bad") && !text.contains("forge"));
+        let none = events(Value::Null);
+        assert!(parse_mode(none.as_bytes(), Search::Live)
+            .unwrap()
+            .contains("Aucune référence"));
+        assert!(parse_mode(
+            none.replace("web_search", "reasoning").as_bytes(),
+            Search::Live
+        )
+        .is_err());
+        assert!(parse_mode(
+            none.replace("web_search", "command_execution").as_bytes(),
+            Search::Live
+        )
+        .is_err());
     }
 
     #[test]
