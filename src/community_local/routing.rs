@@ -41,6 +41,7 @@ impl Route {
 #[serde(deny_unknown_fields)]
 struct Preferences {
     version: u8,
+    #[serde(deserialize_with = "crate::community_memory::unique_map")]
     personas: BTreeMap<String, Route>,
 }
 
@@ -184,6 +185,7 @@ mod tests {
         let id = store.create("kit").unwrap();
         for bad in [
             "{",
+            r#"{"version":1,"personas":{"kit":{"provider":"ollama","model":"qwen2.5:14b"},"kit":{"provider":"codexluna"}}}"#,
             r#"{"version":2,"personas":{}}"#,
             r#"{"version":1,"personas":{"kit":{"provider":"ollama","model":"test:cloud"}}}"#,
             r#"{"version":1,"personas":{"kit":{"provider":"codex","model":"luna"}}}"#,

@@ -104,38 +104,39 @@ impl Thread {
 struct Snapshot {
     version: u32,
     next_id: ThreadId,
-    #[serde(deserialize_with = "unique_threads")]
+    #[serde(deserialize_with = "unique_map")]
     threads: BTreeMap<ThreadId, Thread>,
     #[serde(deserialize_with = "unique_set")]
     blocked: BTreeSet<String>,
 }
 
-// A normal map deserializer would silently overwrite a duplicate thread ID.
-fn unique_threads<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<BTreeMap<ThreadId, Thread>, D::Error> {
-    struct Threads;
-    impl<'de> serde::de::Visitor<'de> for Threads {
-        type Value = BTreeMap<ThreadId, Thread>;
-
+// Never let a later JSON entry silently replace a thread or a provider choice.
+pub(crate) fn unique_map<'de, D, K, V>(deserializer: D) -> Result<BTreeMap<K, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    struct Unique<K, V>(std::marker::PhantomData<(K, V)>);
+    impl<'de, K: Deserialize<'de> + Ord, V: Deserialize<'de>> serde::de::Visitor<'de> for Unique<K, V> {
+        type Value = BTreeMap<K, V>;
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a map of unique thread IDs")
+            formatter.write_str("a map of unique IDs")
         }
-
         fn visit_map<A: serde::de::MapAccess<'de>>(
             self,
             mut entries: A,
         ) -> Result<Self::Value, A::Error> {
-            let mut threads = BTreeMap::new();
-            while let Some((id, thread)) = entries.next_entry()? {
-                if threads.insert(id, thread).is_some() {
-                    return Err(serde::de::Error::custom("duplicate thread ID"));
+            let mut values = BTreeMap::new();
+            while let Some((id, value)) = entries.next_entry()? {
+                if values.insert(id, value).is_some() {
+                    return Err(serde::de::Error::custom("duplicate ID"));
                 }
             }
-            Ok(threads)
+            Ok(values)
         }
     }
-    deserializer.deserialize_map(Threads)
+    deserializer.deserialize_map(Unique(std::marker::PhantomData))
 }
 
 fn unique_set<'de, D: serde::Deserializer<'de>, T: Deserialize<'de> + Ord>(
