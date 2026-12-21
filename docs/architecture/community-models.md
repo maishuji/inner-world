@@ -13,6 +13,14 @@ The [local context builder](../../src/community_local/context.rs) can make addit
 
 Choosing Luna displays a one-time warning before the route is selected. It explains Internet disclosure and subscription quota; selection itself dispatches nothing. The persistent picker detail reminds the owner that each send can disclose current and recent thread text. There is no per-turn modal. The adapter passes its locally constructed bounded prompt to ephemeral Codex with ChatGPT authentication, OpenAI model `gpt-6-luna` and `low` effort. It allows 60 seconds and rejects empty, NUL-containing or over-4,096-byte replies. The [filesystem boundary](../../src/isolation.rs) is not a network filter.
 
+## One-shot web search
+
+Only the Luna button creates `Pending::Web`. Dispatch rechecks the route, thread and worker. `CodexTurn::web` accepts a question and persona, not history. Only this purpose selects `web_search="live"`; ordinary sends, continuation and Library use `disabled`. Keep the pinned binary, restricted tools, ephemeral ChatGPT login and existing deadline. Shared networking is not a domain allowlist. Search providers may receive derived queries. Prompt instructions treat pages as untrusted; they do not prove immunity to prompt injection.
+
+The [pinned JSONL schema](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/exec_events.rs) permits optional results. Within 256 events and 256 KiB, require a completed search action, a subsequent answer and turn completion. Reject unrelated tools. Retain at most five distinct conservative HTTPS strings (384 bytes each) from structured result URL fields only. Never fetch the links. A completed search with no usable URLs is distinct from an unconfirmed search. Model text is never evidence. The GTK expander renders plain text independently of Markdown.
+
+[Snapshot storage](../adr/0005-community-memory.md) saves references separately from model history. Later turns may reuse the saved question and answer. Cancellation and stale results follow the ordinary worker lifecycle. Tests use synthetic events and injected engines; live model support, account permissions, result shapes and quota remain unverified.
+
 ## Picker contract: choose a model without changing the contact
 
 The header shows the effective provider and model with a text distinction between **Local** and **Distant**, including an accessible label. Keep model information out of message bubbles. Group local and remote choices in the same picker. Show whether the active choice is inherited or temporary. Do not query a remote provider just to display this menu.
