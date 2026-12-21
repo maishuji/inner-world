@@ -534,7 +534,6 @@ struct Output {
 }
 
 fn parse_mode(bytes: &[u8], search: Search) -> Result<Output, String> {
-    let mut searched = false;
     let mut sources = Vec::new();
     let mut message = None;
     let mut completed = false;
@@ -564,13 +563,15 @@ fn parse_mode(bytes: &[u8], search: Search) -> Result<Output, String> {
                         continue;
                     }
                     let item = &e["item"];
-                    match item["action"]["type"].as_str() {
-                        Some("search") => searched = true,
-                        Some("open_page" | "find_in_page") => (),
-                        _ => return Err(INVALID.into()),
-                    }
                     // A message preceding a tool call is progress, not the final answer.
                     message = None;
+                    // Codex 0.173 emits completion even on failure. Only search results
+                    // can establish evidence, never a page opened by the model.
+                    match item["action"]["type"].as_str() {
+                        Some("search") => (),
+                        Some("open_page" | "find_in_page") => continue,
+                        _ => return Err(INVALID.into()),
+                    }
                     if let Some(results) = item["results"].as_array() {
                         for entry in results {
                             if sources.len() == 5 {
@@ -605,13 +606,13 @@ fn parse_mode(bytes: &[u8], search: Search) -> Result<Output, String> {
         if !started || answer.trim().is_empty() {
             return Err(INVALID.into());
         }
-        if !searched {
+        if sources.is_empty() {
             return Err(NO_SEARCH.into());
         }
     }
     Ok(Output {
         answer,
-        sources: searched.then_some(sources),
+        sources: (search == Search::Live).then_some(sources),
     })
 }
 
@@ -835,9 +836,24 @@ mod tests {
             ["https://example.org/a"]
         );
         let none = events(Value::Null);
+        for results in [
+            Value::Null,
+            json!([]),
+            json!([{}]),
+            json!([{"url":"javascript:bad"}]),
+        ] {
+            assert_eq!(
+                parse_mode(events(results).as_bytes(), Search::Live).unwrap_err(),
+                NO_SEARCH
+            );
+        }
+        let opened = json!({"type":"item.completed","item":{"type":"web_search","action":{"type":"open_page"},"results":[{"url":"https://example.org/"}]}});
+        let mut lines: Vec<_> = none.lines().map(str::to_owned).collect();
+        lines.insert(2, opened.to_string());
+        let mixed = lines.join("\n");
         assert_eq!(
-            parse_mode(none.as_bytes(), Search::Live).unwrap().sources,
-            Some(Vec::new())
+            parse_mode(mixed.as_bytes(), Search::Live).unwrap_err(),
+            NO_SEARCH
         );
         assert!(parse_mode(
             none.replace("web_search", "reasoning").as_bytes(),
