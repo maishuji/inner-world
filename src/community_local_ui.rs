@@ -2767,6 +2767,36 @@ mod tests {
 
     #[test]
     #[ignore = "requires a GTK display"]
+    fn web_failure_and_cancel_keep_the_question_without_saving_a_turn() {
+        let app = test_app("org.carnetecho.WebCancel");
+        for cancel in [true, false] {
+            let engine: Arc<dyn ChatEngine> = if cancel {
+                Arc::new(WaitForCancel)
+            } else {
+                Arc::new(ContextLimitEngine)
+            };
+            let w = build_with_engine(&app, engine);
+            w.models.select_row(w.models.row_at_index(1).as_ref());
+            selection_warning(&app).response(gtk::ResponseType::Accept);
+            let buffer = w.composer.buffer();
+            buffer.set_text("Question Web");
+            w.web.emit_clicked();
+            assert!(w.session.borrow().worker.is_some());
+            if cancel {
+                w.cancel.emit_clicked();
+            }
+            wait_for_worker(&w);
+            assert_eq!(
+                buffer.text(&buffer.start_iter(), &buffer.end_iter(), false),
+                "Question Web"
+            );
+            assert!(w.session.borrow().history().is_empty());
+            close_and_release(&app, w);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
     fn web_question_is_luna_only_and_never_reuses_history_or_search_mode() {
         let app = test_app("org.carnetecho.LunaWeb");
         let w = build_with_engine(&app, Arc::new(FakeEngine));

@@ -654,6 +654,29 @@ mod tests {
         let text = parse_mode(data.as_bytes(), Search::Live).unwrap();
         assert_eq!(text.answer, "Réponse sans liens");
         assert_eq!(text.sources.unwrap(), ["https://example.org/a"]);
+        let many = events(Value::Array(
+            (0..8)
+                .map(|id| json!({"url":format!("https://example.org/{id}")}))
+                .collect(),
+        ));
+        assert_eq!(
+            parse_mode(many.as_bytes(), Search::Live)
+                .unwrap()
+                .sources
+                .unwrap()
+                .len(),
+            5
+        );
+        let too_many = format!("{}{}", "{\"type\":\"thread.started\"}\n".repeat(256), data);
+        assert!(parse_mode(too_many.as_bytes(), Search::Live).is_err());
+        let fake_links = data.replace("Réponse sans liens", "https://fabricated.example/");
+        assert_eq!(
+            parse_mode(fake_links.as_bytes(), Search::Live)
+                .unwrap()
+                .sources
+                .unwrap(),
+            ["https://example.org/a"]
+        );
         let none = events(Value::Null);
         assert_eq!(
             parse_mode(none.as_bytes(), Search::Live).unwrap().sources,
