@@ -80,6 +80,7 @@ struct Widgets {
     send: gtk::Button,
     web: gtk::Button,
     web_notice: gtk::Label,
+    search_port: Cell<Option<u16>>,
     continue_button: gtk::Button,
     reply_limit: gtk::DropDown,
     cancel: gtk::Button,
@@ -373,9 +374,7 @@ fn build_window(
     status.set_wrap(true);
     status.set_xalign(0.0);
     layout.append(&status);
-    let web_notice = gtk::Label::builder()
-        .label("Web : question seule, partage possible avec des moteurs de recherche. L’échange reste dans le fil et peut servir de contexte aux prochains messages.")
-        .wrap(true).xalign(0.0).build();
+    let web_notice = gtk::Label::builder().wrap(true).xalign(0.0).build();
     web_notice.add_css_class("dim-label");
     layout.append(&web_notice);
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -390,7 +389,7 @@ fn build_window(
     let quit = gtk::Button::with_label("Quitter");
     quit.update_property(&[gtk::accessible::Property::Label("Quitter Carnet Echo")]);
     let web = gtk::Button::with_label("Rechercher sur le Web");
-    web.set_tooltip_text(Some("Question seule, sans historique. Des requêtes peuvent être partagées avec des moteurs de recherche. Question et réponse enregistrées et réutilisables dans ce fil. Quota ChatGPT."));
+    web.set_tooltip_text(Some("Question publique sans historique (1 024 octets maximum). Les extraits sont transmis au modèle choisi."));
     actions.append(&send);
     actions.append(&web);
     actions.append(&cancel);
@@ -408,6 +407,12 @@ fn build_window(
         send: send.clone(),
         web: web.clone(),
         web_notice,
+        search_port: Cell::new(
+            std::env::var("CARNET_ECHO_SEARXNG_PORT")
+                .ok()
+                .and_then(|p| p.parse().ok())
+                .filter(|p| *p != 0),
+        ),
         continue_button: gtk::Button::with_label("Continuer la réponse"),
         reply_limit,
         cancel: cancel.clone(),
@@ -875,12 +880,25 @@ fn start_generation(widgets: &Rc<Widgets>, pending: Pending) {
     };
 
     let searching = matches!(pending, Pending::Web(_));
-    if searching && !matches!(route, Route::CodexLuna {}) {
-        return;
-    }
+    let lookup = match &pending {
+        Pending::Web(text) => {
+            let Some(port) = widgets.search_port.get() else {
+                widgets
+                    .status
+                    .set_text("Configurez le port de SearXNG avant de rechercher.");
+                return;
+            };
+            Some((port, text.clone()))
+        }
+        _ => None,
+    };
     state.generation = state.generation.wrapping_add(1);
     let request_id = state.generation;
-    let previous = state.store.threads()[&thread_id].summary().cloned();
+    let previous = if searching {
+        None
+    } else {
+        state.store.threads()[&thread_id].summary().cloned()
+    };
     let limit = match widgets.reply_limit.selected() {
         0 => ReplyLimit::Short,
         1 => ReplyLimit::Normal,
@@ -900,24 +918,6 @@ fn start_generation(widgets: &Rc<Widgets>, pending: Pending) {
         }
         Pending::Continue(_) => state.history()[state.history().len() - 2..].to_vec(),
     };
-    let codex_turn = if matches!(route, Route::CodexLuna {}) {
-        let result = match &pending {
-            Pending::Web(text) => CodexTurn::web(persona, text),
-            Pending::Send(text) => CodexTurn::new(persona, state.history(), text),
-            Pending::Continue(partial) => {
-                CodexTurn::continuation(persona, &history[0].content, partial)
-            }
-        };
-        match result {
-            Ok(turn) => Some(turn),
-            Err(error) => {
-                widgets.status.set_text(&error);
-                return;
-            }
-        }
-    } else {
-        None
-    };
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = cancel.clone();
     let compacting = Arc::new(AtomicBool::new(false));
@@ -928,47 +928,75 @@ fn start_generation(widgets: &Rc<Widgets>, pending: Pending) {
     let spawn_result = thread::Builder::new()
         .name("carnet-echo-chat".into())
         .spawn(move || {
-            let result = match (route, codex_turn) {
-                (Route::CodexLuna {}, Some(turn)) => {
-                    let partial = continuing.then(|| history[1].content.as_str());
-                    match engine {
-                        Some(fake) => fake
-                            .reply(
-                                &[Message {
-                                    role: Role::User,
-                                    content: turn.preview().to_owned(),
-                                }],
+            let generate = move || {
+                let mut history = history;
+                let mut sources = None;
+                if let Some((port, question)) = lookup {
+                    let research =
+                        carnet_echo::community_local::web::search(port, &question, &worker_cancel)?;
+                    if worker_cancel.load(Ordering::Acquire) {
+                        return Err("Recherche annulée.".into());
+                    }
+                    history.push(Message {
+                        role: Role::User,
+                        content: research.prompt,
+                    });
+                    sources = Some(research.sources);
+                }
+                let mut reply = match route {
+                    Route::CodexLuna {} => {
+                        let turn = if continuing {
+                            CodexTurn::continuation(
+                                persona,
+                                &history[0].content,
+                                &history[1].content,
+                            )?
+                        } else {
+                            let (current, recent) =
+                                history.split_last().ok_or("Message absent.")?;
+                            CodexTurn::new(persona, recent, &current.content)?
+                        };
+                        let partial = continuing.then(|| history[1].content.as_str());
+                        match engine {
+                            Some(fake) => fake
+                                .reply(
+                                    &[Message {
+                                        role: Role::User,
+                                        content: turn.preview().to_owned(),
+                                    }],
+                                    &worker_cancel,
+                                )
+                                .and_then(|text| turn.reply(text, partial)),
+                            None => turn.send(&worker_cancel, partial),
+                        }
+                    }
+                    Route::Ollama { model } => {
+                        let local = SelectedOllama::for_persona(&model, persona);
+                        let backend = engine.as_deref().unwrap_or(&local);
+                        if continuing {
+                            continue_answer(
+                                backend,
+                                &history[0].content,
+                                &history[1].content,
                                 &worker_cancel,
+                                limit,
                             )
-                            .and_then(|text| turn.reply(text, partial)),
-                        None => turn.send(&worker_cancel, partial),
+                        } else {
+                            prepare_reply_with_limit(
+                                backend,
+                                &history,
+                                previous.as_ref(),
+                                &worker_cancel,
+                                limit,
+                                || worker_compacting.store(true, Ordering::Release),
+                            )
+                        }
                     }
-                }
-                (Route::Ollama { model }, None) => {
-                    let local = SelectedOllama::for_persona(&model, persona);
-                    let backend = engine.as_deref().unwrap_or(&local);
-                    if continuing {
-                        continue_answer(
-                            backend,
-                            &history[0].content,
-                            &history[1].content,
-                            &worker_cancel,
-                            limit,
-                        )
-                    } else {
-                        prepare_reply_with_limit(
-                            backend,
-                            &history,
-                            previous.as_ref(),
-                            &worker_cancel,
-                            limit,
-                            || worker_compacting.store(true, Ordering::Release),
-                        )
-                    }
-                }
-                _ => Err("Choix du modèle modifié. Aucun envoi.".into()),
+                }?;
+                reply.web_sources = sources;
+                Ok(reply)
             };
-            let _ = sender.send((request_id, result));
+            let _ = sender.send((request_id, generate()));
         });
     let Ok(join) = spawn_result else {
         widgets
@@ -1719,7 +1747,7 @@ fn render_transcript(
             let pair = index / 2 + 1;
             if let Some(urls) = thread.and_then(|thread| thread.web_sources(pair)) {
                 let links = if urls.is_empty() {
-                    "Aucune référence exploitable fournie par Codex.".to_owned()
+                    "Aucune référence exploitable enregistrée.".to_owned()
                 } else {
                     urls.join("\n\n")
                 };
@@ -2788,6 +2816,7 @@ mod tests {
             w.models.select_row(w.models.row_at_index(1).as_ref());
             selection_warning(&app).response(gtk::ResponseType::Accept);
             let buffer = w.composer.buffer();
+            serve_search(&w, SEARCH_RESULT);
             buffer.set_text("Question Web");
             w.web.emit_clicked();
             assert!(w.session.borrow().worker.is_some());
@@ -2806,59 +2835,124 @@ mod tests {
 
     #[test]
     #[ignore = "requires a GTK display"]
-    fn web_question_is_luna_only_and_never_reuses_history_or_search_mode() {
-        let app = test_app("org.carnetecho.LunaWeb");
+    fn web_empty_search_keeps_draft_without_a_model_reply() {
+        let app = test_app("org.carnetecho.WebEmpty");
+        let w = build_with_engine(&app, Arc::new(FakeEngine));
+        w.search_port.set(None);
+        render_view(&w);
+        assert!(!w.web.is_sensitive());
+        serve_search(&w, r#"{"results":[]}"#);
+        let buffer = w.composer.buffer();
+        buffer.set_text("Question Web");
+        w.web.emit_clicked();
+        wait_for_worker(&w);
+        assert!(w.status.text().contains("Aucun extrait"));
+        assert!(w.session.borrow().history().is_empty());
+        assert_eq!(
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), false),
+            "Question Web"
+        );
+        close_and_release(&app, w);
+    }
+
+    fn serve_search(w: &Widgets, response: &'static str) {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        w.search_port.set(Some(server.local_addr().unwrap().port()));
+        render_view(w);
+        server.set_nonblocking(true).unwrap();
+        thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut client = loop {
+                if let Ok((client, _)) = server.accept() {
+                    break client;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            };
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = std::io::BufReader::new(&client);
+            use std::io::BufRead;
+            let mut length = 0;
+            for line in reader.by_ref().lines() {
+                let Ok(line) = line else { return };
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(size) = line.strip_prefix("Content-Length: ") {
+                    length = size.parse::<usize>().unwrap();
+                }
+            }
+            if length > 4096 || reader.read_exact(&mut vec![0; length]).is_err() {
+                return;
+            }
+            let _ = write!(
+                client,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{response}"
+            );
+        });
+    }
+
+    const SEARCH_RESULT: &str =
+        r#"{"results":[{"url":"https://example.org/ref","content":"Extrait public"}]}"#;
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn web_question_uses_selected_model_without_history_or_implicit_search() {
+        let app = test_app("org.carnetecho.WebRoutes");
         let w = build_with_engine(&app, Arc::new(FakeEngine));
         w.session
             .borrow_mut()
             .store
             .commit_pair(1, "Privé", "Secret")
             .unwrap();
-        assert!(!w.web.is_visible());
-        w.session
-            .borrow_mut()
-            .store
-            .commit_web(
-                1,
-                "Exemple",
-                "Réponse",
-                vec!["https://example.org/ref".into()],
-                false,
-            )
-            .unwrap();
-        render_view(&w);
-        assert!(
-            find_widget(w.transcript.upcast_ref(), &|e: &gtk::Expander| e
-                .label()
-                .is_some_and(|s| s.starts_with("Recherche Web")))
-            .is_some()
-        );
-        w.composer.buffer().set_text("Question publique");
-        w.web.emit_clicked();
-        assert!(w.session.borrow().worker.is_none());
-        w.models.select_row(w.models.row_at_index(1).as_ref());
-        selection_warning(&app).response(gtk::ResponseType::Accept);
-        assert!(w.web.is_visible() && w.web.is_sensitive());
-        w.web.emit_clicked();
-        assert!(!w.web.is_sensitive());
-        wait_for_worker(&w);
-        {
+        for remote in [false, true] {
+            if remote {
+                w.models.select_row(w.models.row_at_index(1).as_ref());
+                selection_warning(&app).response(gtk::ResponseType::Accept);
+            }
+            serve_search(&w, SEARCH_RESULT);
+            assert!(w.web.is_visible() && w.web.is_sensitive());
+            w.composer.buffer().set_text("Question publique");
+            w.web.emit_clicked();
+            assert!(!w.web.is_sensitive());
+            wait_for_worker(&w);
             let state = w.session.borrow();
-            let text = &state.history()[5].content;
-            assert!(text.contains("recherche Web") && text.contains("Question publique"));
-            assert!(!text.contains("Privé") && !text.contains("Secret"));
+            let h = state.history();
+            assert_eq!(h[h.len() - 2].content, "Question publique");
+            let text = &h.last().unwrap().content;
+            assert!(text.contains("Extrait public") && text.contains("Question publique"));
+            assert_eq!(text.contains("Message actuel :"), remote);
+            assert!(
+                !text.contains("Privé")
+                    && !text.contains("Secret")
+                    && !text.contains("example.org")
+            );
+            assert_eq!(
+                state.store.threads()[&1].web_sources(h.len() / 2).unwrap(),
+                ["https://example.org/ref"]
+            );
+            assert!(
+                find_widget(w.transcript.upcast_ref(), &|e: &gtk::Expander| e
+                    .label()
+                    .is_some_and(|s| s.starts_with("Recherche Web")))
+                .is_some()
+            );
         }
+        w.search_port.set(None);
         w.composer.buffer().set_text("Suite normale");
         w.send.emit_clicked();
         wait_for_worker(&w);
-        assert!(!w.session.borrow().history()[7]
-            .content
-            .contains("example.org/ref"));
         assert!(w.session.borrow().history()[7]
             .content
             .contains("Message actuel : Suite normale"));
-        w.models.select_row(w.models.row_at_index(0).as_ref());
-        assert!(!w.web.is_visible());
         close_and_release(&app, w);
     }
 
