@@ -553,6 +553,7 @@ struct Output {
 }
 
 fn parse_mode(bytes: &[u8], search: Search) -> Result<Output, String> {
+    let mut web_started = false;
     let mut sources = Vec::new();
     let mut message = None;
     let mut completed = false;
@@ -578,7 +579,14 @@ fn parse_mode(bytes: &[u8], search: Search) -> Result<Output, String> {
                 Some("error") if !started => (),
                 Some("reasoning") => (),
                 Some("web_search") if started && search == Search::Live => {
-                    if e["type"] != "item.completed" {
+                    if !sources.is_empty() {
+                        return Err(NO_SEARCH.into());
+                    }
+                    if e["type"] == "item.started" {
+                        if web_started {
+                            return Err(NO_SEARCH.into());
+                        }
+                        web_started = true;
                         continue;
                     }
                     let item = &e["item"];
@@ -586,10 +594,11 @@ fn parse_mode(bytes: &[u8], search: Search) -> Result<Output, String> {
                     message = None;
                     // Codex 0.173 emits completion even on failure. Only search results
                     // can establish evidence, never a page opened by the model.
-                    match item["action"]["type"].as_str() {
-                        Some("search") => (),
-                        Some("open_page" | "find_in_page") => continue,
-                        _ => return Err(INVALID.into()),
+                    let action = &item["action"];
+                    if action["type"] != "search"
+                        || action["queries"].as_array().is_some_and(|q| q.len() > 1)
+                    {
+                        return Err(NO_SEARCH.into());
                     }
                     if let Some(results) = item["results"].as_array() {
                         for entry in results {
@@ -605,6 +614,9 @@ fn parse_mode(bytes: &[u8], search: Search) -> Result<Output, String> {
                                 }
                             }
                         }
+                    }
+                    if sources.is_empty() {
+                        return Err(NO_SEARCH.into());
                     }
                 }
                 Some("agent_message") => {
@@ -887,14 +899,29 @@ mod tests {
                 NO_SEARCH
             );
         }
-        let opened = json!({"type":"item.completed","item":{"type":"web_search","action":{"type":"open_page"},"results":[{"url":"https://example.org/"}]}});
-        let mut lines: Vec<_> = none.lines().map(str::to_owned).collect();
-        lines.insert(2, opened.to_string());
-        let mixed = lines.join("\n");
-        assert_eq!(
-            parse_mode(mixed.as_bytes(), Search::Live).unwrap_err(),
-            NO_SEARCH
+        for action in ["open_page", "find_in_page"] {
+            let page = data.replace("\"search\"", &format!("\"{action}\""));
+            assert_eq!(
+                parse_mode(page.as_bytes(), Search::Live).unwrap_err(),
+                NO_SEARCH
+            );
+        }
+        for second in [&none, &data] {
+            let mut lines: Vec<_> = data.lines().collect();
+            lines.insert(2, second.lines().nth(1).unwrap());
+            assert!(parse_mode(lines.join("\n").as_bytes(), Search::Live).is_err());
+        }
+        let begin = r#"{"type":"item.started","item":{"type":"web_search"}}"#;
+        let mut lines: Vec<_> = data.lines().collect();
+        lines.insert(1, begin);
+        assert!(parse_mode(lines.join("\n").as_bytes(), Search::Live).is_ok());
+        lines.insert(1, begin);
+        assert!(parse_mode(lines.join("\n").as_bytes(), Search::Live).is_err());
+        let batch = data.replace(
+            "\"type\":\"search\"",
+            r#""type":"search","queries":["a","b"]"#,
         );
+        assert!(parse_mode(batch.as_bytes(), Search::Live).is_err());
         assert!(parse_mode(
             none.replace("web_search", "reasoning").as_bytes(),
             Search::Live
