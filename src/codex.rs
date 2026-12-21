@@ -349,7 +349,16 @@ fn diagnostic_event(event: &Value) -> String {
         .find_map(Value::as_str)
         .unwrap_or_default()
         .to_ascii_lowercase();
+        // JSONL flattens startup warnings into error items. These labels are
+        // hints only: never forward the original message or change routing.
         let category = [
+            (
+                "model-metadata",
+                &["model metadata for", "fallback metadata"][..],
+            ),
+            ("experimental", &["under-development features enabled"]),
+            ("deprecated", &["is deprecated"]),
+            ("web-config", &["web_search", "web search disabled"]),
             (
                 "rate-limit",
                 &["rate limit", "usage limit", "quota", "429"][..],
@@ -771,6 +780,25 @@ mod tests {
 
     #[test]
     fn web_diagnostics_never_echo_provider_fields() {
+        for (warning, category) in [
+            ("Model metadata for `private` not found", "model-metadata"),
+            (
+                "Under-development features enabled: private",
+                "experimental",
+            ),
+            (
+                "`[features].private` is deprecated and ignored.",
+                "deprecated",
+            ),
+            ("web_search disabled for private", "web-config"),
+            ("private", "unclassified"),
+        ] {
+            let event = json!({"type":"item.completed","item":{"type":"error","message":warning}});
+            assert_eq!(
+                diagnostic_event(&event),
+                format!("item.completed {category}")
+            );
+        }
         let event = json!({"type":"item.completed","item":{"type":"web_search","query":"secret", "action":{"type":"search"},"results":[{"url":"https://secret.test/", "title":"secret"}]}});
         assert_eq!(
             diagnostic_event(&event),
