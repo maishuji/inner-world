@@ -17,6 +17,7 @@ use std::{
 };
 
 const AUTH: &str = "ChatGPT file login required";
+const NO_SEARCH: &str = "Codex completed without a confirmed web search";
 const FAILED: &str = "Codex request failed";
 const INVALID: &str = "Invalid Codex response";
 const CANCEL: &str = "Codex suggestion cancelled";
@@ -276,7 +277,11 @@ impl CodexTurn {
                 "Isolation indisponible. Vérifiez Bubblewrap et la version de Codex."
             }
         })?;
-        let text = self.dispatch(cmd, cancel).map_err(|_| if self.search == Search::Live { "Recherche Web non confirmée. Vérifiez la connexion, le quota et la disponibilité de la recherche. Aucun nouvel essai automatique.".to_owned() } else { "Échec de Codex. Vérifiez la connexion, le quota et la disponibilité de Luna. Aucun nouvel essai automatique.".to_owned() })?;
+        let text = self.dispatch(cmd, cancel).map_err(|error| match error.as_str() {
+            NO_SEARCH => "Luna a répondu sans recherche Web confirmée. Réponse écartée, aucun nouvel essai automatique.",
+            _ if self.search == Search::Live => "Recherche Web non confirmée. Vérifiez la connexion, le quota et la disponibilité de la recherche. Aucun nouvel essai automatique.",
+            _ => "Échec de Codex. Vérifiez la connexion, le quota et la disponibilité de Luna. Aucun nouvel essai automatique.",
+        })?;
         let mut reply = self.reply(text.answer, partial)?;
         reply.web_sources = text.sources;
         Ok(reply)
@@ -484,6 +489,7 @@ fn run_text(
             Ok(_) => "parsed",
             Err(_) if overflow => "byte-limit",
             Err(CANCEL) => "cancelled",
+            Err(NO_SEARCH) => "no-confirmed-search",
             Err(INVALID) => "invalid-stream",
             Err("Codex request timed out") => "timeout",
             Err(_) => "process-error",
@@ -595,8 +601,13 @@ fn parse_mode(bytes: &[u8], search: Search) -> Result<Output, String> {
         return Err(INVALID.into());
     }
     let answer = message.ok_or(INVALID)?;
-    if search == Search::Live && (!searched || answer.trim().is_empty()) {
-        return Err(INVALID.into());
+    if search == Search::Live {
+        if !started || answer.trim().is_empty() {
+            return Err(INVALID.into());
+        }
+        if !searched {
+            return Err(NO_SEARCH.into());
+        }
     }
     Ok(Output {
         answer,
@@ -737,6 +748,24 @@ mod tests {
                 format!(r#"web_search="{expected}""#).as_str()
             );
         }
+    }
+
+    #[test]
+    fn completed_turn_without_search_is_not_a_transport_failure() {
+        let events = br#"{"type":"thread.started"}
+{"type":"item.completed","item":{"type":"error","message":"startup diagnostic"}}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"type":"agent_message","text":"progress"}}
+{"type":"item.completed","item":{"type":"agent_message","text":"ordinary answer"}}
+{"type":"turn.completed"}"#;
+        assert_eq!(
+            parse_mode(events, Search::Disabled).unwrap().answer,
+            "ordinary answer"
+        );
+        assert_eq!(
+            parse_mode(events, Search::Live).unwrap_err(),
+            "Codex completed without a confirmed web search"
+        );
     }
 
     #[test]

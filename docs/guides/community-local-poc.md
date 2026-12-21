@@ -55,7 +55,7 @@ With Luna selected, type a self-contained public question and choose **Recherche
 
 Expand **Recherche Web** under the answer to inspect up to five non-clickable HTTPS links returned by Codex. These are search results, not verified citations. The model can also write links in its own text. If Codex reports a completed search without usable references, the panel says so. Without a confirmed search the app keeps your draft instead of silently answering from model knowledge. **Annuler** cannot undo an external request.
 
-The local thread stores the question, answer and reference list. Later ordinary messages can reuse the question and answer, including any links in the prose, but not the separate reference list. **Before downgrading:** older builds cannot read a snapshot containing Web entries. Keep a backup from before your first search. The prototype was tested with synthetic events, not a live account.
+The local thread stores the question, answer and reference list. Later ordinary messages can reuse the question and answer, including any links in the prose, but not the separate reference list. **Before downgrading:** older builds cannot read a snapshot containing Web entries. Keep a backup from before your first search. Synthetic tests pass, but two live Luna attempts did not confirm a search. A normal answer without a search event is discarded, not presented as a Web result.
 
 ## Appearance and accessibility
 

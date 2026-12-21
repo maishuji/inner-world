@@ -19,7 +19,9 @@ Only the Luna button creates `Pending::Web`. Dispatch rechecks the route, thread
 
 The [pinned JSONL schema](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/exec/src/exec_events.rs) permits optional results. Within 256 events and 256 KiB, require a completed search action, a subsequent answer and turn completion. Reject unrelated tools. Retain at most five distinct conservative HTTPS strings (384 bytes each) from structured result URL fields only. Never fetch the links. A completed search with no usable URLs is distinct from an unconfirmed search. Model text is never evidence. The GTK expander renders plain text independently of Markdown.
 
-[Snapshot storage](../adr/0005-community-memory.md) saves references separately from model history. Later turns may reuse the saved question and answer. Cancellation and stale results follow the ordinary worker lifecycle. Tests use synthetic events and injected engines; live model support, account permissions, result shapes and quota remain unverified.
+[Snapshot storage](../adr/0005-community-memory.md) saves references separately from model history. Later turns may reuse the saved question and answer. Cancellation and stale results follow the ordinary worker lifecycle. Tests use synthetic events and injected engines. Two live attempts did not establish search support. On 2026-12-21, Codex CLI 0.173.0 with Luna returned exit 0, an unclassified startup diagnostic, two agent messages and turn completion, but no web search event. This does not establish a quota, account or network failure.
+
+For an explicitly authorized Web probe only, set `CARNET_ECHO_WEB_DIAGNOSTICS=1` in the application environment. It emits allowlisted event categories, counts, sizes and process status to stderr, not raw events, query text, credentials, answers or URLs. Error categories are heuristic. Enabling diagnostics itself does not send anything. Each explicit live attempt may consume quota.
 
 ## Picker contract: choose a model without changing the contact
 
