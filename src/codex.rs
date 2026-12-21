@@ -301,6 +301,12 @@ impl CodexTurn {
             Duration::from_secs(60),
             self.search,
         )?;
+        if web_diagnostics(self.search) {
+            eprintln!(
+                "web: accepted references={}",
+                text.sources.as_ref().map_or(0, Vec::len)
+            );
+        }
         if text.answer.trim().is_empty() || text.answer.len() > 4096 || text.answer.contains('\0') {
             return Err(INVALID.into());
         }
@@ -316,6 +322,78 @@ fn run(
 ) -> Result<Vec<String>, String> {
     let text = run_text(cmd, input, cancel, timeout, Search::Disabled)?;
     parse_labels(&text.answer)
+}
+
+// Allowlist event names and counts only. Never log JSON, prompts, URLs or tool output.
+fn diagnostic_event(event: &Value) -> String {
+    let item = &event["item"];
+    let kind = match event["type"].as_str() {
+        Some(name @ ("thread.started" | "turn.started" | "turn.completed")) => return name.into(),
+        Some(
+            name @ ("item.started" | "item.completed" | "item.updated" | "error" | "turn.failed"),
+        ) => name,
+        _ => return "unknown".into(),
+    };
+    if matches!(kind, "error" | "turn.failed") || item["type"] == "error" {
+        let msg = [
+            &event["error"]["message"],
+            &event["message"],
+            &item["message"],
+        ]
+        .into_iter()
+        .find_map(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+        let category = [
+            (
+                "rate-limit",
+                &["rate limit", "usage limit", "quota", "429"][..],
+            ),
+            (
+                "authentication",
+                &["401", "unauthorized", "login", "expired"],
+            ),
+            (
+                "unsupported",
+                &["not supported", "unsupported", "not available"],
+            ),
+            ("network", &["timed out", "connection", "dns"]),
+        ]
+        .into_iter()
+        .find(|(_, words)| words.iter().any(|w| msg.contains(w)))
+        .map_or("unclassified", |(name, _)| name);
+        return format!("{kind} {category}");
+    }
+    match item["type"].as_str() {
+        Some("web_search") => {
+            let action = item["action"]["type"]
+                .as_str()
+                .filter(|s| matches!(*s, "search" | "open_page" | "find_in_page" | "other"))
+                .unwrap_or("unknown");
+            let results = item["results"].as_array().map_or_else(
+                || "missing".to_owned(),
+                |rows| {
+                    let urls = rows.iter().filter(|r| r["url"].is_string()).count();
+                    format!("{} urls={urls}", rows.len())
+                },
+            );
+            format!("{kind} web_search {action} results={results}")
+        }
+        Some("agent_message") => format!(
+            "{kind} agent_message bytes={}",
+            item["text"].as_str().map_or(0, str::len)
+        ),
+        Some(
+            name @ ("reasoning" | "command_execution" | "mcp_tool_call" | "todo_list"
+            | "file_change"),
+        ) => format!("{kind} {name}"),
+        _ => format!("{kind} unknown"),
+    }
+}
+
+fn web_diagnostics(search: Search) -> bool {
+    search == Search::Live
+        && env::var_os("CARNET_ECHO_WEB_DIAGNOSTICS").as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 
 // Nonblocking parent endpoints keep both directions under the same deadline,
@@ -345,8 +423,10 @@ fn run_text(
         .spawn()
         .map_err(|_| FAILED)?;
     drop(cmd);
+    let mut bytes = Vec::new();
+    let mut exit = None;
+    let mut overflow = false;
     let result = (|| {
-        let mut bytes = Vec::new();
         let mut closed = false;
         loop {
             if cancel.load(Ordering::Acquire) {
@@ -374,6 +454,7 @@ fn run_text(
                 Ok(0) => true,
                 Ok(n) => {
                     if bytes.len() + n > LIMIT {
+                        overflow = true;
                         return Err(INVALID.into());
                     }
                     bytes.extend_from_slice(&buf[..n]);
@@ -383,6 +464,7 @@ fn run_text(
                 Err(_) => return Err(FAILED.into()),
             };
             if let Some(status) = child.try_wait().map_err(|_| FAILED)? {
+                exit = Some(status);
                 if !status.success() {
                     return Err(FAILED.into());
                 }
@@ -396,6 +478,27 @@ fn run_text(
     if result.is_err() {
         let _ = child.kill();
         let _ = child.wait();
+    }
+    if web_diagnostics(search) {
+        let stage = match result.as_ref().map_err(String::as_str) {
+            Ok(_) => "parsed",
+            Err(_) if overflow => "byte-limit",
+            Err(CANCEL) => "cancelled",
+            Err(INVALID) => "invalid-stream",
+            Err("Codex request timed out") => "timeout",
+            Err(_) => "process-error",
+        };
+        eprintln!("web: {stage} exit={exit:?} bytes={}", bytes.len());
+        for (i, line) in bytes
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .enumerate()
+            .take(257)
+        {
+            let summary = serde_json::from_slice(line)
+                .map_or_else(|_| "invalid-json".into(), |e| diagnostic_event(&e));
+            eprintln!("web: {} {summary}", i + 1);
+        }
     }
     result
 }
@@ -634,6 +737,31 @@ mod tests {
                 format!(r#"web_search="{expected}""#).as_str()
             );
         }
+    }
+
+    #[test]
+    fn web_diagnostics_never_echo_provider_fields() {
+        let event = json!({"type":"item.completed","item":{"type":"web_search","query":"secret", "action":{"type":"search"},"results":[{"url":"https://secret.test/", "title":"secret"}]}});
+        assert_eq!(
+            diagnostic_event(&event),
+            "item.completed web_search search results=1 urls=1"
+        );
+        assert_eq!(
+            diagnostic_event(&json!({"type":"secret", "message":"secret"})),
+            "unknown"
+        );
+        assert_eq!(
+            diagnostic_event(
+                &json!({"type":"turn.failed", "error":{"message":"secret rate limit exceeded"}})
+            ),
+            "turn.failed rate-limit"
+        );
+        assert_eq!(
+            diagnostic_event(
+                &json!({"type":"item.completed","item":{"type":"agent_message","text":"secret"}})
+            ),
+            "item.completed agent_message bytes=6"
+        );
     }
 
     #[test]
