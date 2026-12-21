@@ -830,6 +830,7 @@ fn begin_continuation(widgets: &Rc<Widgets>) {
         if state.worker.is_some()
             || !can_send(&state)
             || !thread.is_truncated(pairs)
+            || thread.web_sources(pairs).is_some()
             || thread
                 .summary()
                 .is_some_and(|summary| summary.through >= pairs)
@@ -1771,7 +1772,10 @@ fn render_transcript(
             if let Some(thread) = thread.filter(|thread| thread.is_truncated(pair)) {
                 let full = MAX_ASSISTANT_BYTES.saturating_sub(message.content.len())
                     < MIN_CONTINUATION_BYTES;
-                let notice = gtk::Label::new(Some(if full {
+                let web = thread.web_sources(pair).is_some();
+                let notice = gtk::Label::new(Some(if web {
+                    "Réponse Web interrompue. Les extraits ne sont pas conservés. Lancez une nouvelle recherche pour approfondir."
+                } else if full {
                     "Réponse interrompue : espace insuffisant. Demandez la suite dans un nouveau message."
                 } else {
                     "Réponse interrompue : limite de génération atteinte."
@@ -1780,7 +1784,8 @@ fn render_transcript(
                 notice.set_max_width_chars(72);
                 notice.set_wrap(true);
                 card.append(&notice);
-                if !full
+                if !web
+                    && !full
                     && index + 1 == messages.len()
                     && pending.is_none()
                     && can_send(&state)
@@ -2831,6 +2836,29 @@ mod tests {
             assert!(w.session.borrow().history().is_empty());
             close_and_release(&app, w);
         }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn web_truncation_cannot_be_extended_without_search_context() {
+        let app = test_app("org.carnetecho.WebPartial");
+        let w = build_with_engine(&app, Arc::new(FakeEngine));
+        w.session
+            .borrow_mut()
+            .store
+            .commit_web(
+                1,
+                "Q",
+                "Début",
+                vec!["https://example.org/ref".into()],
+                true,
+            )
+            .unwrap();
+        render_view(&w);
+        assert!(w.continue_button.parent().is_none());
+        w.continue_button.emit_clicked();
+        assert!(w.session.borrow().worker.is_none());
+        close_and_release(&app, w);
     }
 
     #[test]

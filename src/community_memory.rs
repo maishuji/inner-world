@@ -111,7 +111,7 @@ fn valid_sources(urls: &[String]) -> bool {
 }
 
 impl Thread {
-    /// A completed search can have no usable links. Ordinary replies return None.
+    /// Ordinary replies return None. Only legacy snapshots may have empty references.
     pub fn web_sources(&self, pair: usize) -> Option<&[String]> {
         self.web_sources.get(&pair).map(Vec::as_slice)
     }
@@ -602,6 +602,7 @@ impl WorldStore {
         let thread = self.writable_thread(id)?;
         let pair = thread.history.len() / 2;
         if !thread.is_truncated(pair)
+            || thread.web_sources(pair).is_some()
             || thread.summary().is_some_and(|s| s.through >= pair)
             || thread
                 .history
@@ -864,6 +865,9 @@ mod tests {
         drop(store);
         let mut store = WorldStore::open(root.path()).unwrap();
         assert!(store.threads()[&id].is_truncated(4));
+        assert!(store
+            .continue_reply(id, "Début", "Début et fin", false)
+            .is_err());
         assert_eq!(
             store.threads()[&id].web_sources(4).unwrap(),
             ["https://example.org/b"]
