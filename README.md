@@ -20,7 +20,7 @@ make run
 
 Choose **Nouvelle conversation** to preview the profiles in a French modal dialog. Select **Avec Rook** or **Avec Kit** to start a thread, or **Annuler** to cancel. Blocked contacts are disabled. Write a message and choose **Envoyer**. You can switch among separate conversations and drafts in the same window. Completed exchanges and explicit thread actions are saved locally. Closing the window discards unsent drafts and pending requests, not saved threads. There is no Library access or remote fallback.
 
-Ollama is the default. [Codex · Luna · Distant](docs/guides/community-local-poc.md#choose-luna) is the optional remote choice in the same model picker. Choosing Luna shows a warning once; each explicit send or continuation then uses the ChatGPT subscription without a per-turn confirmation. The prompt may include recent messages from that thread and is sent to OpenAI over the Internet. Selecting or saving Luna alone sends nothing. No live in-thread request has been verified.
+Ollama is the default. [Codex · Luna · Distant](docs/guides/community-local-poc.md#choose-luna) is the optional remote choice in the same model picker. Choosing Luna shows a warning once; each explicit send or continuation then uses the ChatGPT subscription without a per-turn confirmation. The prompt may include recent messages from that thread and is sent to OpenAI over the Internet. Selecting or saving Luna alone sends nothing. For a single public question, [Rechercher sur le Web](docs/guides/community-local-poc.md#ask-luna-a-web-question) requests a search without thread history. Ordinary sends never enable search. Live search support has not been verified.
 
 ## Overview
 

@@ -41,13 +41,21 @@ Your unsent draft stays in the composer. **Annuler** or a failed continuation le
 
 ## Choose Luna
 
-Luna requires Internet access, the [pinned Codex CLI and Bubblewrap setup](library-usage.md#optional-codex-suggestions), a compatible file-backed ChatGPT login and access to `gpt-6-luna`. Web search is disabled.
+Luna requires Internet access, the [pinned Codex CLI and Bubblewrap setup](library-usage.md#optional-codex-suggestions), a compatible file-backed ChatGPT login and access to `gpt-6-luna`. Ordinary messages and continuations cannot start a web search.
 
 Open the model picker in an active, unblocked thread and select **Codex · Luna · Distant**. A one-time warning explains that messages and recent conversation context may be sent to OpenAI over the Internet and consume ChatGPT subscription quota. Choosing Luna itself sends nothing. After acknowledging the warning, **Envoyer** and **Continuer la réponse** dispatch directly, without a confirmation dialog on each turn. The picker continues to show the provider and disclosure reminder while Luna is selected. Restoring a saved preference does not reopen the warning or contact the provider. Check the active model before sending.
 
 A normal message can include the persona instructions, your new message, and up to three recent complete exchanges from this thread, including locally generated text. Continuation includes the original question and interrupted answer tail. Neither includes saved summaries, other threads or Library notes. The exact application input is bounded and generated locally; Codex or OpenAI may apply additional instructions or metadata not displayed by the app. A successful response is saved in the originating thread, and a continuation extends the prior response.
 
 Luna uses low reasoning effort and requests at most 120 words; the Ollama reply-length control does not apply. If a request fails, check your login, connection, quota and model access. Choose Ollama to work offline. There is no automatic retry, model substitution or API-key fallback. Cancelling an in-flight request cannot retract data already sent or recover quota. Local deletion does not erase provider-side records. The owner previously reported success with the standalone Luna test; no live in-thread request has been verified.
+
+## Ask Luna a web question
+
+With Luna selected, type a self-contained public question and choose **Rechercher sur le Web**. For example, “Quelle est la dernière version stable de Rust ?” This action sends the question and short persona instructions to OpenAI, not earlier exchanges, summaries or Library notes. Search queries may reach third parties. One action can use multiple searches and consume subscription quota. **Envoyer** and Enter keep their normal behavior. Search is not a saved preference.
+
+Expand **Recherche Web** under the answer to inspect up to five non-clickable HTTPS links returned by Codex. These are search results, not verified citations. The model can also write links in its own text. If Codex reports a completed search without usable references, the panel says so. Without a confirmed search the app keeps your draft instead of silently answering from model knowledge. **Annuler** cannot undo an external request.
+
+The local thread stores the question, answer and reference list. Later ordinary messages can reuse the question and answer, including any links in the prose, but not the separate reference list. **Before downgrading:** older builds cannot read a snapshot containing Web entries. Keep a backup from before your first search. The prototype was tested with synthetic events, not a live account.
 
 ## Appearance and accessibility
 
