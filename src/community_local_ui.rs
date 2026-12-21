@@ -898,19 +898,19 @@ fn start_generation(widgets: &Rc<Widgets>, pending: Pending) {
         .spawn(move || {
             let result = match (route, codex_turn) {
                 (Route::CodexLuna {}, Some(turn)) => {
-                    let answer = match engine {
-                        Some(fake) => fake.reply(
-                            &[Message {
-                                role: Role::User,
-                                content: turn.preview().to_owned(),
-                            }],
-                            &worker_cancel,
-                        ),
-                        None => turn.send(&worker_cancel),
-                    };
-                    answer.and_then(|text| {
-                        CodexTurn::reply(text, continuing.then(|| history[1].content.as_str()))
-                    })
+                    let partial = continuing.then(|| history[1].content.as_str());
+                    match engine {
+                        Some(fake) => fake
+                            .reply(
+                                &[Message {
+                                    role: Role::User,
+                                    content: turn.preview().to_owned(),
+                                }],
+                                &worker_cancel,
+                            )
+                            .and_then(|text| turn.reply(text, partial)),
+                        None => turn.send(&worker_cancel, partial),
+                    }
                 }
                 (Route::Ollama { model }, None) => {
                     let local = SelectedOllama::for_persona(&model, persona);
