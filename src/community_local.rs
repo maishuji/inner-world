@@ -12,6 +12,7 @@ use std::{
 pub(crate) mod context;
 mod profile;
 pub mod routing;
+pub mod web;
 pub use context::{continue_answer, prepare_reply, prepare_reply_with_limit, ContextReply};
 pub use profile::Persona;
 
