@@ -901,6 +901,7 @@ mod tests {
                     "expériences personnelles",
                     "données sensibles",
                     "aucun outil",
+                    "extraits Web",
                 ] {
                     assert!(prompt.contains(anchor), "missing {anchor}");
                 }
