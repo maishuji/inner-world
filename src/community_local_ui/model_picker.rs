@@ -207,12 +207,15 @@ impl Picker {
         w.web_notice.set_visible(persona.is_some());
         let configured = w.search_port.get().is_some();
         w.web.set_sensitive(configured && writable && available);
+        w.web_notice.set_tooltip_text((!configured).then_some(
+            "Définissez CARNET_ECHO_SEARXNG_PORT avec le port de votre instance locale SearXNG, puis relancez l’application.",
+        ));
         w.web_notice.set_text(if !configured {
-            "Web : question seule · Recherche désactivée. Configurez CARNET_ECHO_SEARXNG_PORT pour utiliser SearXNG local."
+            "Web : question seule · SearXNG non configuré."
         } else if remote {
-            "Web : question seule transmise via SearXNG aux moteurs externes. Question et extraits envoyés à OpenAI (quota ChatGPT). Échange conservé et réutilisable dans ce fil."
+            "Web : question seule aux moteurs externes via SearXNG. Question et extraits à OpenAI (quota ChatGPT). Échange conservé et réutilisable ici."
         } else {
-            "Web : question seule transmise via SearXNG aux moteurs externes. Extraits traités par Ollama. Échange conservé et réutilisable dans ce fil."
+            "Web : question seule aux moteurs externes via SearXNG. Extraits traités par Ollama. Échange conservé et réutilisable ici."
         });
         w.models.set_sensitive(writable);
         w.reply_limit
