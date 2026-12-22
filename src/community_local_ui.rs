@@ -174,6 +174,7 @@ fn build_window(
     let disclosure = gtk::Label::new(Some(
         "Persona artificielle · Échanges enregistrés sur cet appareil. Brouillons non enregistrés. Aucun accès à la Library. Ollama : traitement local. Luna : message et jusqu’à trois échanges récents, même locaux, envoyés à OpenAI via Internet · quota ChatGPT.",
     ));
+    disclosure.add_css_class("caption");
     disclosure.set_wrap(true);
     disclosure.set_xalign(0.0);
     layout.append(&disclosure);
@@ -375,7 +376,7 @@ fn build_window(
     status.set_xalign(0.0);
     layout.append(&status);
     let web_notice = gtk::Label::builder().wrap(true).xalign(0.0).build();
-    web_notice.add_css_class("dim-label");
+    web_notice.add_css_class("caption");
     layout.append(&web_notice);
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let send = gtk::Button::with_label("Envoyer");
@@ -2630,7 +2631,12 @@ mod tests {
             .all(|(size, base)| *size > base));
         assert!(!increase.is_sensitive());
         assert!(decrease.has_focus());
-        assert!(window.measure(gtk::Orientation::Vertical, 720).0 < 1000);
+        for port in [None, Some(8080)] {
+            widgets.search_port.set(port);
+            widgets.picker.sync(&widgets, &widgets.session.borrow());
+            let height = window.measure(gtk::Orientation::Vertical, 720).0;
+            assert!(height < 1000, "minimum height {height}, Web port {port:?}");
+        }
         reset.grab_focus();
         reset.emit_clicked();
         assert!(increase.has_focus());
