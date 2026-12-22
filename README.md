@@ -22,7 +22,7 @@ Choose **Nouvelle conversation** to preview the profiles in a French modal dialo
 
 Ollama is the default. [Codex · Luna · Distant](docs/guides/community-local-poc.md#choose-luna) is the optional remote choice in the same model picker. Choosing Luna shows a warning once; each explicit send or continuation then uses the ChatGPT subscription without a per-turn confirmation. The prompt may include recent messages from that thread and is sent to OpenAI over the Internet. Selecting or saving Luna alone sends nothing.
 
-Optional [Web search](docs/guides/community-local-poc.md#ask-a-web-question) requires a trusted local SearXNG instance with JSON enabled. Only **Rechercher sur le Web** sends your public question (up to 1,024 UTF-8 bytes) to SearXNG, which may query multiple external engines even when you choose Ollama. Your selected model (Ollama or Luna) answers from untrusted snippets without thread history. Results are not proof. This route has not been verified live.
+Optional [Web search](docs/guides/community-local-poc.md#ask-a-web-question) requires a trusted local SearXNG instance with JSON enabled. Only **Rechercher sur le Web** sends your public question (up to 1,024 UTF-8 bytes) to SearXNG, which may query multiple external engines even when you choose Ollama. Your selected model (Ollama or Luna) answers from untrusted snippets without thread history. The app does not open the linked pages. If the snippets omit a detail, check the original source yourself.
 
 ## Overview
 

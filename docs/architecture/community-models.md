@@ -22,7 +22,16 @@ At `d17ad82`, retrieval is independent of inference. Codex tools and native Web 
 3. Send the question and JSON-encoded snippets with persona instructions to the user-selected Ollama model or Luna, without history or summaries. Luna discloses this prompt to OpenAI. Instructions to ignore untrusted snippet content cannot prevent all prompt injection. References do not prove the answer.
 4. [Save the exchange and URLs](../adr/0005-community-memory.md), not the retrieval prompt. Model prose may reproduce snippets. A truncated Web answer cannot be continued because the retrieval context is not retained.
 
-**Historical evidence:** Three trials of the retired native Luna search failed to establish a usable search. They do not establish the cause or test the replacement. The SearXNG route has not been verified live.
+**Decision:** Keep snippet retrieval independent of the model. Do not retry with another provider or open pages automatically. Three earlier native Luna trials did not establish a usable search; their cause remains unknown.
+
+**Live adapter checks (2026-12-22, `a876636`):** Kit was asked for the latest stable Rust version and release date, once per route, without history. Both searches returned five references. Both models identified 1.100.1 from a releases.rs snippet and explicitly withheld the missing date. The [official release notes](https://doc.rust-lang.org/stable/releases.html) independently confirmed 1.100.1 on 2026-11-27. A link to those notes was returned, but its snippet did not include the date.
+
+| Selected model | SearXNG | Generation |
+| --- | ---: | ---: |
+| Ollama `qwen2.5:14b` | 2.21 s | 15.22 s |
+| Codex `gpt-6-luna`, low effort | 1.38 s | 11.90 s |
+
+These are single observations with different snippets, not a benchmark. The live checks exercised retrieval and inference, not GTK or persistence. Separate GTK tests used local fixtures.
 
 ## Picker contract: choose a model without changing the contact
 

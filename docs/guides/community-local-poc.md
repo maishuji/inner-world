@@ -68,7 +68,7 @@ Expand **Recherche Web** to inspect up to five HTTPS references. Snippets are un
 
 The thread saves the question, answer and references, not the snippets themselves. Text the model repeats in its answer can persist and enter later conversation context; the separate reference list cannot. A truncated Web answer cannot be continued. Ask a new Web question to search again.
 
-**Before downgrading:** keep a backup from before your first saved Web exchange. Older builds cannot read snapshots with Web entries. The [SearXNG route](../architecture/community-models.md#one-shot-web-search) has not been verified live.
+**Before downgrading:** keep a backup from before your first saved Web exchange. Older builds cannot read snapshots with Web entries. See [live adapter checks and their limits](../architecture/community-models.md#one-shot-web-search) for what was tested with each model.
 
 ## Appearance and accessibility
 
