@@ -3156,14 +3156,21 @@ mod tests {
         let w = build_with_engine(&app, Arc::new(FakeEngine));
         w.models.select_row(w.models.row_at_index(1).as_ref());
         let dialog = selection_warning(&app);
-        assert!(dialog
+        let disclosure = dialog
             .content_area()
             .first_child()
             .unwrap()
             .downcast::<gtk::Label>()
             .unwrap()
-            .text()
-            .contains("À chaque envoi"));
+            .text();
+        for expected in [
+            "Luna utilise votre quota ChatGPT",
+            "Pour le Web, OpenAI reçoit la question et les extraits sans historique",
+            "Pour un envoi ordinaire, OpenAI reçoit votre message et jusqu’à trois échanges récents",
+            "Le choix du modèle seul ne transmet rien",
+        ] {
+            assert!(disclosure.contains(expected), "{disclosure}");
+        }
         dialog.response(gtk::ResponseType::Accept);
         drop(dialog);
         assert!(matches!(
