@@ -18,6 +18,7 @@ const MAX_SETTINGS_BYTES: usize = 8192;
 pub(crate) enum SettingsFile {
     Appearance,
     Models,
+    Search,
 }
 
 impl SettingsFile {
@@ -25,6 +26,7 @@ impl SettingsFile {
         match self {
             Self::Appearance => "appearance.json",
             Self::Models => "models.json",
+            Self::Search => "search.json",
         }
     }
 }
