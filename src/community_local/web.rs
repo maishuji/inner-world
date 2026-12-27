@@ -18,7 +18,7 @@ pub struct Research {
     pub sources: Vec<String>,
 }
 
-/// Send a single form POST to the user's loopback SearXNG instance.
+/// Check the loopback service before posting the question once.
 pub fn search(port: u16, question: &str, cancel: &AtomicBool) -> Result<Research, String> {
     retrieve(Some(port), question, cancel, || {})
 }
@@ -38,11 +38,7 @@ pub fn retrieve(
     {
         return Err("Question Web invalide (maximum 1 024 octets UTF-8).".into());
     }
-    let send = |port| post(port, question, cancel, on_search);
-    match port {
-        Some(port) => send(port),
-        None => service::with_service(None, cancel, send),
-    }
+    service::with_service(port, cancel, |port| post(port, question, cancel, on_search))
 }
 
 fn post(
@@ -167,19 +163,58 @@ mod tests {
         for status in [400, 403] {
             let server = listener();
             let port = server.local_addr().unwrap().port();
-            let worker = thread::spawn(move || {
-                let (mut client, headers, _) = accept_body(&server);
-                assert!(headers.starts_with("GET /healthz "));
-                write!(client, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nok").unwrap();
-                drop(client);
-                let (mut client, headers, body) = accept_body(&server);
-                assert!(headers.starts_with("POST /search "));
-                assert_eq!(body, b"format=json&q=");
-                write!(client, "HTTP/1.1 {status} Error\r\nConnection: close\r\n\r\n{{\"error\":\"No query\"}}").unwrap();
-            });
+            let worker = thread::spawn(move || preflight(&server, 200, status, None));
             let result = probe(Some(port), &AtomicBool::new(false));
             worker.join().unwrap();
             assert_eq!(result.is_ok(), status == 400);
+        }
+    }
+
+    fn preflight(
+        server: &std::net::TcpListener,
+        health: u16,
+        json: u16,
+        cancel: Option<&AtomicBool>,
+    ) {
+        let (mut client, headers, body) = accept_body(server);
+        assert!(headers.starts_with("GET /healthz HTTP/"));
+        assert!(body.is_empty());
+        write!(
+            client,
+            "HTTP/1.1 {health} Status\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        drop(client);
+        if health != 200 {
+            return;
+        }
+        let (mut client, headers, body) = accept_body(server);
+        assert!(headers.starts_with("POST /search HTTP/"));
+        assert_eq!(body, b"format=json&q=");
+        if let Some(flag) = cancel {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let _ = write!(
+            client,
+            "HTTP/1.1 {json} Status\r\nConnection: close\r\n\r\n{{\"error\":\"No query\"}}"
+        );
+    }
+
+    #[test]
+    fn failed_or_cancelled_preflight_never_starts_search() {
+        for (health, json, stop) in [(503, 400, false), (200, 403, false), (200, 400, true)] {
+            let server = listener();
+            let port = server.local_addr().unwrap().port();
+            let cancel = AtomicBool::new(false);
+            thread::scope(|scope| {
+                let flag = stop.then_some(&cancel);
+                scope.spawn(move || preflight(&server, health, json, flag));
+                let error = retrieve(Some(port), "private", &cancel, || {
+                    panic!("early disclosure")
+                })
+                .unwrap_err();
+                assert_eq!(error == super::super::CANCELLED, stop);
+            });
         }
     }
 
@@ -189,6 +224,7 @@ mod tests {
         let port = server.local_addr().unwrap().port();
         let (notify, started) = std::sync::mpsc::channel();
         let worker = thread::spawn(move || {
+            preflight(&server, 200, 400, None);
             let (mut client, headers, body) = accept_body(&server);
             started.try_recv().unwrap();
             assert!(headers.starts_with("POST /search HTTP/1.1\r\n"));
