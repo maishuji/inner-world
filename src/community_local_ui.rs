@@ -3059,37 +3059,43 @@ mod tests {
         server.set_nonblocking(true).unwrap();
         thread::spawn(move || {
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
-            let mut client = loop {
-                if let Ok((client, _)) = server.accept() {
-                    break client;
+            for (status, response) in [
+                ("200 OK", "ok"),
+                ("400 Bad Request", r#"{"error":"No query"}"#),
+                ("200 OK", response),
+            ] {
+                let mut client = loop {
+                    if let Ok((client, _)) = server.accept() {
+                        break client;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                };
+                client
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = std::io::BufReader::new(&client);
+                use std::io::BufRead;
+                let mut length = 0;
+                for line in reader.by_ref().lines() {
+                    let Ok(line) = line else { return };
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(size) = line.strip_prefix("Content-Length: ") {
+                        length = size.parse::<usize>().unwrap();
+                    }
                 }
-                if std::time::Instant::now() >= deadline {
+                if length > 4096 || reader.read_exact(&mut vec![0; length]).is_err() {
                     return;
                 }
-                thread::sleep(Duration::from_millis(5));
-            };
-            client
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let mut reader = std::io::BufReader::new(&client);
-            use std::io::BufRead;
-            let mut length = 0;
-            for line in reader.by_ref().lines() {
-                let Ok(line) = line else { return };
-                if line.is_empty() {
-                    break;
-                }
-                if let Some(size) = line.strip_prefix("Content-Length: ") {
-                    length = size.parse::<usize>().unwrap();
-                }
+                let _ = write!(
+                    client,
+                    "HTTP/1.1 {status}\r\nConnection: close\r\n\r\n{response}"
+                );
             }
-            if length > 4096 || reader.read_exact(&mut vec![0; length]).is_err() {
-                return;
-            }
-            let _ = write!(
-                client,
-                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{response}"
-            );
         });
     }
 
