@@ -1,6 +1,9 @@
 use carnet_echo::codex::CodexTurn;
 mod appearance;
 mod model_picker;
+mod search_settings;
+mod search_ui;
+use carnet_echo::community_local::search_mode::{self, SearchMode};
 
 use carnet_echo::community_local::routing::{Route, Routes};
 use model_picker::Picker;
@@ -60,7 +63,14 @@ enum Pending {
     Continue(String),
 }
 
+enum SearchProgress {
+    Searching,
+    Sources(Vec<String>),
+}
 struct Worker {
+    original: Option<String>,
+    progress: mpsc::Receiver<SearchProgress>,
+    sources: Vec<String>,
     request_id: u64,
     thread_id: ThreadId,
     pending: Option<Pending>,
@@ -81,6 +91,10 @@ struct Widgets {
     web: gtk::Button,
     web_notice: gtk::Label,
     search_port: Cell<Option<u16>>,
+    search_mode: Cell<SearchMode>,
+    search_invalid: Cell<bool>,
+    search: search_ui::Panel,
+    links: gtk::Label,
     continue_button: gtk::Button,
     reply_limit: gtk::DropDown,
     cancel: gtk::Button,
@@ -371,13 +385,32 @@ fn build_window(
     enter_to_send.set_tooltip_text(Some("Maj + Entrée : retour à la ligne"));
     layout.append(&enter_to_send);
 
-    let status = gtk::Label::new(Some("Votre message n’a pas été envoyé."));
+    let status = gtk::Label::builder()
+        .accessible_role(gtk::AccessibleRole::Status)
+        .label("Votre message n’a pas été envoyé.")
+        .build();
     status.set_wrap(true);
     status.set_xalign(0.0);
     layout.append(&status);
     let web_notice = gtk::Label::builder().wrap(true).xalign(0.0).build();
     web_notice.add_css_class("caption");
     layout.append(&web_notice);
+    web_notice.set_tooltip_text(Some("SearXNG est un métamoteur local : il transmet la question aux moteurs de recherche externes. Ce n’est ni le modèle ni la persona."));
+    let search = search_ui::Panel::new();
+    layout.append(&search.root);
+    let links = gtk::Label::builder()
+        .visible(false)
+        .selectable(true)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .build();
+    layout.append(&links);
+    let port = std::env::var_os("CARNET_ECHO_SEARXNG_PORT");
+    let parsed = port
+        .as_ref()
+        .and_then(|v| v.to_str()?.parse::<u16>().ok())
+        .filter(|p| *p != 0);
+    let mode = search_mode::load(&store);
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let send = gtk::Button::with_label("Envoyer");
     send.add_css_class("suggested-action");
@@ -408,12 +441,11 @@ fn build_window(
         send: send.clone(),
         web: web.clone(),
         web_notice,
-        search_port: Cell::new(
-            std::env::var("CARNET_ECHO_SEARXNG_PORT")
-                .ok()
-                .and_then(|p| p.parse().ok())
-                .filter(|p| *p != 0),
-        ),
+        search_port: Cell::new(parsed),
+        search_invalid: Cell::new(port.is_some() && parsed.is_none()),
+        search_mode: Cell::new(mode.as_ref().copied().unwrap_or(SearchMode::Off)),
+        search,
+        links,
         continue_button: gtk::Button::with_label("Continuer la réponse"),
         reply_limit,
         cancel: cancel.clone(),
@@ -453,6 +485,13 @@ fn build_window(
         _test_dir: test_dir,
     });
     Picker::connect(&widgets);
+    search_settings::connect(&widgets, &settings_panel);
+    search_ui::connect(&widgets);
+    let links = widgets.links.clone();
+    composer.buffer().connect_changed(move |_| {
+        links.set_visible(false);
+        links.set_text("");
+    });
     refresh_models.connect_clicked({
         let weak = Rc::downgrade(&widgets);
         move |_| {
@@ -474,7 +513,7 @@ fn build_window(
         let weak = Rc::downgrade(&widgets);
         move |_| {
             if let Some(w) = weak.upgrade() {
-                begin_message(&w, Pending::Web);
+                search_ui::web(&w);
             }
         }
     });
@@ -632,6 +671,9 @@ fn build_window(
     refresh_threads(&widgets, None);
     refresh_blocked_list(&widgets);
     describe_thread(&widgets);
+    if let Err(error) = mode {
+        widgets.status.set_text(&format!("{error} Web désactivé. Faites vérifier le fichier search.json avant de réactiver la recherche."));
+    }
     window.present();
     composer.grab_focus();
     widgets
@@ -794,7 +836,13 @@ fn refresh_model_list(widgets: &Rc<Widgets>) {
 }
 
 fn begin_send(widgets: &Rc<Widgets>) {
-    begin_message(widgets, Pending::Send);
+    search_ui::send(widgets);
+}
+
+fn begin_web(widgets: &Rc<Widgets>, query: String) {
+    if widgets.search_mode.get() != SearchMode::Off && !widgets.search_invalid.get() {
+        start_generation(widgets, Pending::Web(query));
+    }
 }
 
 fn begin_message(widgets: &Rc<Widgets>, action: fn(String) -> Pending) {
@@ -889,15 +937,7 @@ fn start_generation(widgets: &Rc<Widgets>, pending: Pending) {
 
     let searching = matches!(pending, Pending::Web(_));
     let lookup = match &pending {
-        Pending::Web(text) => {
-            let Some(port) = widgets.search_port.get() else {
-                widgets
-                    .status
-                    .set_text("Configurez le port de SearXNG avant de rechercher.");
-                return;
-            };
-            Some((port, text.clone()))
-        }
+        Pending::Web(text) => Some((widgets.search_port.get(), text.clone())),
         _ => None,
     };
     state.generation = state.generation.wrapping_add(1);
@@ -933,6 +973,11 @@ fn start_generation(widgets: &Rc<Widgets>, pending: Pending) {
     let engine = widgets.engine.clone();
     let application_hold = widgets.app.hold();
     let (sender, receiver) = mpsc::channel();
+    let original = searching.then(|| {
+        let b = widgets.composer.buffer();
+        b.text(&b.start_iter(), &b.end_iter(), false).to_string()
+    });
+    let (progress_tx, progress) = mpsc::channel();
     let spawn_result = thread::Builder::new()
         .name("carnet-echo-chat".into())
         .spawn(move || {
@@ -940,8 +985,15 @@ fn start_generation(widgets: &Rc<Widgets>, pending: Pending) {
                 let mut history = history;
                 let mut sources = None;
                 if let Some((port, question)) = lookup {
-                    let research =
-                        carnet_echo::community_local::web::search(port, &question, &worker_cancel)?;
+                    let research = carnet_echo::community_local::web::retrieve(
+                        port,
+                        &question,
+                        &worker_cancel,
+                        || {
+                            let _ = progress_tx.send(SearchProgress::Searching);
+                        },
+                    )?;
+                    let _ = progress_tx.send(SearchProgress::Sources(research.sources.clone()));
                     if worker_cancel.load(Ordering::Acquire) {
                         return Err("Recherche annulée.".into());
                     }
@@ -1015,7 +1067,12 @@ fn start_generation(widgets: &Rc<Widgets>, pending: Pending) {
     if !continuing {
         state.drafts.remove(&thread_id);
     }
+    widgets.links.set_visible(false);
+    widgets.links.set_text("");
     state.worker = Some(Worker {
+        original,
+        progress,
+        sources: Vec::new(),
         request_id,
         thread_id,
         pending: Some(pending),
@@ -1035,7 +1092,7 @@ fn start_generation(widgets: &Rc<Widgets>, pending: Pending) {
     } else {
         render_view(widgets);
         let activity = if searching {
-            "effectue une recherche Web"
+            "prépare la recherche Web"
         } else {
             "prépare une réponse"
         };
@@ -1052,7 +1109,24 @@ fn invalidate(state: &mut Session, preserve_draft: bool) {
         if let Some(Pending::Send(text) | Pending::Web(text)) =
             worker.pending.take().filter(|_| preserve_draft)
         {
-            state.drafts.insert(worker.thread_id, text);
+            state
+                .drafts
+                .insert(worker.thread_id, worker.original.take().unwrap_or(text));
+        }
+    }
+}
+
+fn poll_search(worker: &mut Worker, status: &gtk::Label) {
+    for event in worker.progress.try_iter() {
+        match event {
+            SearchProgress::Searching => status.set_text("Recherche Internet en cours…"),
+            SearchProgress::Sources(urls) => {
+                status.set_text(&format!(
+                    "{} résultat(s) exploitable(s) · Synthèse en cours…",
+                    urls.len()
+                ));
+                worker.sources = urls;
+            }
         }
     }
 }
@@ -1063,6 +1137,16 @@ fn cancel_request(widgets: &Widgets, message: &str) {
         state.worker.as_ref().and_then(|w| w.pending.as_ref()),
         Some(Pending::Continue(_))
     );
+    let active = state.active_id;
+    let links = state
+        .worker
+        .as_mut()
+        .filter(|w| Some(w.thread_id) == active && w.pending.is_some())
+        .map(|w| {
+            poll_search(w, &widgets.status);
+            w.sources.join("\n")
+        })
+        .unwrap_or_default();
     invalidate(&mut state, true);
     if continuing {
         update_controls(widgets, &state);
@@ -1070,6 +1154,13 @@ fn cancel_request(widgets: &Widgets, message: &str) {
         drop(state);
         render_view(widgets);
     }
+    if !links.is_empty() {
+        widgets
+            .links
+            .set_text(&format!("Liens temporaires non vérifiés :\n{links}"));
+        widgets.links.set_visible(true);
+    }
+    widgets.composer.grab_focus();
     widgets.status.set_text(message);
 }
 
@@ -1601,13 +1692,16 @@ fn save_reply(
 
 fn poll_worker(widgets: &Widgets) -> glib::ControlFlow {
     let mut state = widgets.session.borrow_mut();
-    let Some(worker) = state.worker.as_ref() else {
+    let Some(worker) = state.worker.as_mut() else {
         return if state.closed {
             glib::ControlFlow::Break
         } else {
             glib::ControlFlow::Continue
         };
     };
+    if worker.pending.is_some() {
+        poll_search(worker, &widgets.status);
+    }
     if worker.pending.is_some() && worker.compacting.swap(false, Ordering::AcqRel) {
         widgets
             .status
@@ -1626,6 +1720,11 @@ fn poll_worker(widgets: &Widgets) -> glib::ControlFlow {
         return glib::ControlFlow::Continue;
     };
     let _ = worker.join.join();
+    if let Err(error) = &result {
+        if error.starts_with("Nettoyage Docker non confirmé") {
+            widgets.status.set_text(error);
+        }
+    }
     if state.closed {
         return glib::ControlFlow::Break;
     }
@@ -1641,13 +1740,27 @@ fn poll_worker(widgets: &Widgets) -> glib::ControlFlow {
             (Pending::Continue(_), Err(error)) => widgets.status.set_text(&format!(
                 "Impossible de continuer : {error} La réponse initiale est conservée."
             )),
-            (Pending::Send(text) | Pending::Web(text), Err(error)) => {
+            (Pending::Web(text), Err(error)) => {
+                state
+                    .drafts
+                    .insert(worker.thread_id, worker.original.clone().unwrap_or(text));
+                widgets.status.set_text(&format!(
+                    "{error} Brouillon conservé. Réglages Web : vérifiez le service si nécessaire."
+                ));
+            }
+            (Pending::Send(text), Err(error)) => {
                 state.drafts.insert(worker.thread_id, text);
                 widgets.status.set_text(&format!("Impossible d’obtenir une réponse : {error} Votre texte est conservé ; vérifiez la connexion ou choisissez un autre modèle."));
             }
         }
+        if let Some(original) = worker.original {
+            if let Some(draft) = state.drafts.get_mut(&worker.thread_id) {
+                *draft = original;
+            }
+        }
         drop(state);
         render_view_at(widgets, reading_position);
+        widgets.composer.grab_focus();
     } else {
         update_controls(widgets, &state);
     }
@@ -2821,6 +2934,42 @@ mod tests {
 
     #[test]
     #[ignore = "requires a GTK display"]
+    fn web_assisted_preview_and_ephemeral_sources() {
+        let app = test_app("org.carnetecho.WebPreview");
+        let w = build_with_engine(&app, Arc::new(WaitForCancel));
+        serve_search(&w, SEARCH_RESULT);
+        w.search_mode.set(SearchMode::Assisted);
+        let draft = "Regarde sur internet quelle est la derniere version de python";
+        let b = w.composer.buffer();
+        b.set_text(draft);
+        assert!(w.search.root.is_visible());
+        w.search.query.buffer().set_text("Python");
+        w.search.cancel.emit_clicked();
+        w.web.emit_clicked();
+        assert!(w.session.borrow().worker.is_none());
+        assert!(w.search.root.is_visible());
+        w.search.query.buffer().set_text("Python");
+        w.web.emit_clicked();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !w.status.text().contains("Synthèse") && std::time::Instant::now() < deadline {
+            let _ = poll_worker(&w);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            matches!(w.session.borrow().worker.as_ref().and_then(|v|v.pending.as_ref()),Some(Pending::Web(q)) if q=="Python")
+        );
+        w.cancel.emit_clicked();
+        wait_for_worker(&w);
+        assert!(w.links.text().contains("https://example.org/ref"));
+        assert_eq!(b.text(&b.start_iter(), &b.end_iter(), false), draft);
+        assert!(w.session.borrow().history().is_empty());
+        b.set_text("Autre question");
+        assert!(w.links.text().is_empty());
+        close_and_release(&app, w);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
     fn web_failure_and_cancel_keep_the_question_without_saving_a_turn() {
         let app = test_app("org.carnetecho.WebCancel");
         for cancel in [true, false] {
@@ -2880,13 +3029,13 @@ mod tests {
         let w = build_with_engine(&app, Arc::new(FakeEngine));
         w.search_port.set(None);
         render_view(&w);
-        assert!(!w.web.is_sensitive());
+        assert!(w.web.is_sensitive());
         serve_search(&w, r#"{"results":[]}"#);
         let buffer = w.composer.buffer();
         buffer.set_text(&"é".repeat(513));
         w.web.emit_clicked();
         assert!(w.session.borrow().worker.is_none());
-        assert!(w.status.text().contains("1024"));
+        assert!(w.status.text().contains("1 024"));
         buffer.set_text("Question Web");
         w.web.emit_clicked();
         wait_for_worker(&w);
