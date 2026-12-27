@@ -1323,6 +1323,9 @@ mod tests {
             headers.push(byte[0]);
         }
         let headers = String::from_utf8(headers).unwrap();
+        if headers.starts_with("GET ") {
+            return (connection, headers, Vec::new());
+        }
         let size: usize = headers
             .to_ascii_lowercase()
             .lines()

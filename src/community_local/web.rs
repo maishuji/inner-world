@@ -2,6 +2,9 @@
 use super::{check_cancel, curl_command, run_http, AtomicBool, Duration, Instant, MAX_USER_BYTES};
 use serde_json::Value;
 
+mod service;
+pub use service::probe;
+
 /// Maximum UTF-8 bytes disclosed in one search question.
 pub const MAX_QUESTION_BYTES: usize = 1024;
 
@@ -17,17 +20,42 @@ pub struct Research {
 
 /// Send a single form POST to the user's loopback SearXNG instance.
 pub fn search(port: u16, question: &str, cancel: &AtomicBool) -> Result<Research, String> {
+    retrieve(Some(port), question, cancel, || {})
+}
+
+/// Notify once immediately before posting the question, never during setup or probes.
+pub fn retrieve(
+    port: Option<u16>,
+    question: &str,
+    cancel: &AtomicBool,
+    on_search: impl FnOnce(),
+) -> Result<Research, String> {
     check_cancel(cancel)?;
-    if port == 0
+    if port == Some(0)
         || question.trim().is_empty()
         || question.len() > MAX_QUESTION_BYTES
         || question.contains('\0')
     {
         return Err("Question Web invalide (maximum 1 024 octets UTF-8).".into());
     }
+    let send = |port| post(port, question, cancel, on_search);
+    match port {
+        Some(port) => send(port),
+        None => service::with_service(None, cancel, send),
+    }
+}
+
+fn post(
+    port: u16,
+    question: &str,
+    cancel: &AtomicBool,
+    on_search: impl FnOnce(),
+) -> Result<Research, String> {
     let mut cmd = curl_command(&format!("http://127.0.0.1:{port}/search"), false, "15");
     // Encode the question from stdin, never in the URL or process arguments.
     cmd.args(["--data", "format=json", "--data-urlencode", "q@-"]);
+    check_cancel(cancel)?;
+    on_search();
     let response = run_http(
         cmd,
         question.as_bytes(),
@@ -119,17 +147,59 @@ mod tests {
     }
 
     #[test]
+    fn rejected_requests_do_not_announce_a_search() {
+        for (port, question, cancelled) in [
+            (Some(0), "Q", false),
+            (None, " ", false),
+            (Some(1), "Q", true),
+        ] {
+            assert!(
+                retrieve(port, question, &AtomicBool::new(cancelled), || panic!(
+                    "unexpected search"
+                ))
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn probe_checks_health_and_empty_query_status_separately() {
+        for status in [400, 403] {
+            let server = listener();
+            let port = server.local_addr().unwrap().port();
+            let worker = thread::spawn(move || {
+                let (mut client, headers, _) = accept_body(&server);
+                assert!(headers.starts_with("GET /healthz "));
+                write!(client, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nok").unwrap();
+                drop(client);
+                let (mut client, headers, body) = accept_body(&server);
+                assert!(headers.starts_with("POST /search "));
+                assert_eq!(body, b"format=json&q=");
+                write!(client, "HTTP/1.1 {status} Error\r\nConnection: close\r\n\r\n{{\"error\":\"No query\"}}").unwrap();
+            });
+            let result = probe(Some(port), &AtomicBool::new(false));
+            worker.join().unwrap();
+            assert_eq!(result.is_ok(), status == 400);
+        }
+    }
+
+    #[test]
     fn post_only_the_question_and_keep_links_out_of_the_prompt() {
         let server = listener();
         let port = server.local_addr().unwrap().port();
+        let (notify, started) = std::sync::mpsc::channel();
         let worker = thread::spawn(move || {
             let (mut client, headers, body) = accept_body(&server);
+            started.try_recv().unwrap();
             assert!(headers.starts_with("POST /search HTTP/1.1\r\n"));
             let data = r#"{"results":[{"url":"file:///bad","content":"ignored"},{"url":"https://example.org/a","content":"Extrait"},{"url":"https://example.org/a","content":"double"},{"url":"https://example.org/b"}]}"#;
             write!(client, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{data}").unwrap();
             String::from_utf8(body).unwrap()
         });
-        let result = search(port, "Été&x=1", &AtomicBool::new(false)).unwrap();
+        let result = retrieve(Some(port), "Été&x=1", &AtomicBool::new(false), || {
+            notify.send(()).unwrap();
+        })
+        .unwrap();
         assert_eq!(
             worker.join().unwrap().to_lowercase(),
             "format=json&q=%c3%89t%c3%a9%26x%3d1"
