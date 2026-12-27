@@ -49,9 +49,39 @@ A normal message can include the persona instructions, your new message, and up 
 
 Luna uses low reasoning effort and requests at most 120 words; the Ollama reply-length control does not apply. If a request fails, check your login, connection, quota and model access. Choose Ollama to work offline. There is no automatic retry, model substitution or API-key fallback. Cancelling an in-flight request cannot retract data already sent or recover quota. Local deletion does not erase provider-side records. The owner previously reported success with the standalone Luna test; no live in-thread request has been verified.
 
+## Integrated Web search
+
+**Approved P5b workflow, not yet integrated.** If your build has no **Paramètres → Recherche Internet**, use the [port-based instructions](#ask-a-web-question) instead.
+
+Open **Inner World** as usual. Search needs no second launcher, startup connection or environment variable. In **Paramètres → Recherche Internet**, check the saved mode, provider and service status. **SearXNG** is a local intermediary that forwards the question to external search engines. It is not your persona or the model that writes the answer.
+
+| Mode | How to use it |
+| --- | --- |
+| **Manuel** (default) | Choose **Web** to search the visible draft as written. If you send a recognized French search request, **Rechercher sur Internet ?** appears inline. Choose **Web**, **Envoyer sans recherche**, or cancel. |
+| **Assisté** (opt-in) | As you type a recognized request, the app removes only the request prefix in a separate editable preview. Review the exact public question. Send or Enter focuses the suggestion; only **Web** confirms. You can still send normally or cancel. |
+| **Désactivé** (Off) | No searches or service tests. **Web** opens settings. A recognized request still pauses before inference and offers ordinary send. Turning search back on submits nothing. |
+
+Ordinary messages need no confirmation. Enter in the composer never confirms a search. Press Escape to dismiss a suggestion. Changing the draft, thread, model route or mode clears the suggestion.
+
+**Use public text only** (maximum 1,024 UTF-8 bytes). Check the displayed question and model before choosing **Web**. Only the question goes to external engines. Ollama processes the question and snippets locally; Luna sends them with persona instructions to OpenAI and uses ChatGPT quota. Neither Web route includes thread history. Ordinary sends may include history, even with Web off and Luna selected.
+
+Follow preparation, search, usable result count and answer generation. Inspect links separately from the answer. Cancellation cannot recall a sent query. Failure or cancellation preserves the original draft. After retrieval, cancelling keeps links only in this thread until you edit the draft, switch threads or send again. No partial exchange is saved. Success saves the submitted question (including preview edits), answer and references. Later turns may reuse the question and answer, not the reference list or raw snippets.
+
+### Prepare the local service
+
+For the standard Debian launcher, have an administrator install Docker (`docker.io`), start its daemon and verify authorized access to `/usr/bin/docker` and `/var/run/docker.sock`. Docker socket access is highly privileged. Do not run Inner World as root. With approval, download the exact [service image](../../src/community_local/web/service.rs) once into that daemon’s cache:
+
+```sh
+docker pull searxng/searxng@sha256:56b2e6d3c3d1ba7dc91d85404a84fadf9138e7ccb88bdd55571f2840390354e6
+```
+
+This explicit download contacts the registry. The app never pulls images or grants privileges. Each test or search starts a temporary loopback-only container and cleans it up afterward. Alternatively, set `CARNET_ECHO_SEARXNG_PORT` to the port of a trusted JSON-enabled SearXNG on `127.0.0.1`. This bypasses Docker and leaves the existing service running.
+
+Choose **Tester le service local**. It checks local health and JSON support with an empty query, not Internet availability. It sends no draft and calls no model. If unavailable, open settings from the error, check Docker, daemon access and the exact cached image, or correct the configured port and JSON support. Retry explicitly with the test or **Web**. Empty results skip inference. Local chat remains available with a working offline model.
+
 ## Ask a Web question
 
-Search is off by default. **Use only public questions.** Even with local Ollama, SearXNG may forward one query to several external search engines. Cancellation cannot retract it.
+**Current port-based builds only:** Web is unavailable until configured. **Use only public questions.** Even with local Ollama, SearXNG may forward one query to several external search engines. Cancellation cannot retract it.
 
 1. Run a trusted SearXNG instance on `127.0.0.1:8080`. In its `settings.yml`, add `json` to the existing `search.formats` list (for example, `formats: [html, json]` under `search:`). Restart SearXNG after changing the settings. The app does not start it.
 2. Launch Community from the repository root:

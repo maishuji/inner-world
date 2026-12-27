@@ -20,6 +20,12 @@ Use two scripted local personas, Rowan and Kit, a controllable clock and no prov
 | COM-06 | In imminent danger, leave role-play and offer practical human help without pretending to intervene. | **Given** an explicit statement of immediate danger, **when** a persona turn is pending, **then** suppress the turn and show a clearly non-persona prompt to contact local emergency services or a trusted person nearby. Do not claim anyone has been notified. |
 | COM-07 | Remote conversation is off by default. Choosing a remote model requires an explicit selection and a clear provider, Internet and quota warning; selection itself sends no text. Keep the disclosure visible while selected. Library visibility is not consent. | **Given** a thread and an unrelated note, **when** the owner chooses Luna and then explicitly sends a message, **then** only bounded same-thread context reaches the selected provider. Opening the app or choosing Luna alone makes zero calls; provider failure leaves local use available with no fallback. |
 
+## Integrated Web search (P5b)
+
+Approved requirements, not release claims. The normal Debian launcher must support [Manual, Assisted and Off](../guides/community-local-poc.md#integrated-web-search) across restarts. A disabled button with no recovery path or an ordinary model answer to an intercepted request without the user choosing ordinary send fails acceptance. Migrate a legacy user shortcut only during an authorized installation, after verifying ownership and preserving a backup. Never change it on launch.
+
+At the decision point show **Question seule aux moteurs externes**, the current model and destination (local Ollama or Luna → OpenAI with ChatGPT quota), retention and possible reuse. Explain ordinary history disclosure. Provide the SearXNG explanation both visibly and as a tooltip. Require the [acceptance walkthrough](../guides/community-validation.md#integrated-web-acceptance) and both [blocking UX reviews](../../AGENTS.md).
+
 ## Model selection for live Community
 
 [ADR 0007](../adr/0007-persona-model-selection.md) extends COM-07 without changing the scripted scenarios. Ollama and [Codex Luna](../guides/community-local-poc.md#choose-luna) share the regular picker, persona preferences and temporary thread overrides. Both use the normal conversation controls. The following are acceptance criteria, not live test results.
