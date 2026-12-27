@@ -51,7 +51,7 @@ Luna uses low reasoning effort and requests at most 120 words; the Ollama reply-
 
 ## Integrated Web search
 
-**Approved P5b workflow, not yet integrated.** If your build has no **Paramètres → Recherche Internet**, use the [port-based instructions](#ask-a-web-question) instead.
+The current source includes integrated Web search (P5b). If your previous installation shows **Rechercher sur le Web** but has no **Paramètres → Recherche Internet**, follow the [earlier port-based workflow](#ask-a-web-question).
 
 Open **Inner World** as usual. Search needs no second launcher, startup connection or environment variable. In **Paramètres → Recherche Internet**, check the saved mode, provider and service status. **SearXNG** is a local intermediary that forwards the question to external search engines. It is not your persona or the model that writes the answer.
 
@@ -77,14 +77,16 @@ docker pull searxng/searxng@sha256:56b2e6d3c3d1ba7dc91d85404a84fadf9138e7ccb88bd
 
 This explicit download contacts the registry. The app never pulls images or grants privileges. Each test or search starts a temporary loopback-only container and cleans it up afterward. Alternatively, set `CARNET_ECHO_SEARXNG_PORT` to the port of a trusted JSON-enabled SearXNG on `127.0.0.1`. This bypasses Docker and leaves the existing service running.
 
-Choose **Tester le service local**. It checks local health and JSON support with an empty query, not Internet availability. It sends no draft and calls no model. If unavailable, open settings from the error, check Docker, daemon access and the exact cached image, or correct the configured port and JSON support. Retry explicitly with the test or **Web**. Empty results skip inference. Local chat remains available with a working offline model.
+On both managed and explicitly configured ports, the app checks local health and JSON support with an empty query before sending your question. These checks show readiness, not service identity or Internet access. Use only a port you trust.
+
+Choose **Tester le service local** to run just those checks. The test sends no draft and calls no model. If unavailable, open settings from the error, check Docker, daemon access and the exact cached image, or correct the configured port and JSON support. Retry explicitly with the test or **Web**. Empty results skip inference. Local chat remains available with a working offline model.
 
 ## Ask a Web question
 
-**Current port-based builds only:** Web is unavailable until configured. **Use only public questions.** Even with local Ollama, SearXNG may forward one query to several external search engines. Cancellation cannot retract it.
+**Earlier port-only builds:** Web is unavailable until configured. **Use only public questions.** Even with local Ollama, SearXNG may forward one query to several external search engines. Cancellation cannot retract it.
 
 1. Run a trusted SearXNG instance on `127.0.0.1:8080`. In its `settings.yml`, add `json` to the existing `search.formats` list (for example, `formats: [html, json]` under `search:`). Restart SearXNG after changing the settings. The app does not start it.
-2. Launch Community from the repository root:
+2. From the source checkout matching that earlier build, launch Community:
 
    ```sh
    CARNET_ECHO_SEARXNG_PORT=8080 cargo run --locked -- --community-local
