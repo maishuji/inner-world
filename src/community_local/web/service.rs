@@ -89,11 +89,7 @@ fn empty_response(reply: &str) -> bool {
     reply
         .strip_suffix("400")
         .and_then(|body| serde_json::from_str::<Value>(body).ok())
-        .is_some_and(|v| {
-            v["error"]
-                .as_str()
-                .is_some_and(|error| !error.trim().is_empty())
-        })
+        .is_some_and(|v| v["error"] == "No query")
 }
 
 fn binding(text: &str) -> Result<u16, String> {

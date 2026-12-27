@@ -163,7 +163,7 @@ mod tests {
         for status in [400, 403] {
             let server = listener();
             let port = server.local_addr().unwrap().port();
-            let worker = thread::spawn(move || preflight(&server, 200, status, None));
+            let worker = thread::spawn(move || preflight(&server, 200, status, "No query", None));
             let result = probe(Some(port), &AtomicBool::new(false));
             worker.join().unwrap();
             assert_eq!(result.is_ok(), status == 400);
@@ -174,6 +174,7 @@ mod tests {
         server: &std::net::TcpListener,
         health: u16,
         json: u16,
+        message: &str,
         cancel: Option<&AtomicBool>,
     ) {
         let (mut client, headers, body) = accept_body(server);
@@ -196,19 +197,24 @@ mod tests {
         }
         let _ = write!(
             client,
-            "HTTP/1.1 {json} Status\r\nConnection: close\r\n\r\n{{\"error\":\"No query\"}}"
+            "HTTP/1.1 {json} Status\r\nConnection: close\r\n\r\n{{\"error\":\"{message}\"}}"
         );
     }
 
     #[test]
     fn failed_or_cancelled_preflight_never_starts_search() {
-        for (health, json, stop) in [(503, 400, false), (200, 403, false), (200, 400, true)] {
+        for (health, json, message, stop) in [
+            (503, 400, "No query", false),
+            (200, 403, "No query", false),
+            (200, 400, "No query", true),
+            (200, 400, "Invalid configuration", false),
+        ] {
             let server = listener();
             let port = server.local_addr().unwrap().port();
             let cancel = AtomicBool::new(false);
             thread::scope(|scope| {
                 let flag = stop.then_some(&cancel);
-                scope.spawn(move || preflight(&server, health, json, flag));
+                scope.spawn(move || preflight(&server, health, json, message, flag));
                 let error = retrieve(Some(port), "private", &cancel, || {
                     panic!("early disclosure")
                 })
@@ -224,7 +230,7 @@ mod tests {
         let port = server.local_addr().unwrap().port();
         let (notify, started) = std::sync::mpsc::channel();
         let worker = thread::spawn(move || {
-            preflight(&server, 200, 400, None);
+            preflight(&server, 200, 400, "No query", None);
             let (mut client, headers, body) = accept_body(&server);
             started.try_recv().unwrap();
             assert!(headers.starts_with("POST /search HTTP/1.1\r\n"));
