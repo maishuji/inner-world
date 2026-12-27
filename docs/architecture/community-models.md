@@ -13,6 +13,15 @@ The [local context builder](../../src/community_local/context.rs) can make addit
 
 Choosing Luna displays a one-time warning before the route is selected. It explains Internet disclosure and subscription quota; selection itself dispatches nothing. The persistent picker detail reminds the owner that each send can disclose current and recent thread text. There is no per-turn modal. The adapter passes its locally constructed bounded prompt to ephemeral Codex with ChatGPT authentication, OpenAI model `gpt-6-luna` and `low` effort. It allows 60 seconds and rejects empty, NUL-containing or over-4,096-byte replies. The [filesystem boundary](../../src/isolation.rs) is not a network filter.
 
+## Integrated search lifecycle
+
+P5b is the approved extension to the [one-shot retrieval contract](#one-shot-web-search), not evidence of a shipped launcher. The [mode guide](../guides/community-local-poc.md#integrated-web-search) describes the user decisions.
+
+1. Restore the mode locally. Starting the app does not contact search services or Docker. Recognize French intent locally before ordinary inference, without history or a remote classifier. Bind previews to draft, thread, mode and model route. Only explicit Web confirmation dispatches the displayed question. Off also blocks probes.
+2. For a test or confirmed search, the [service adapter](../../src/community_local/web/service.rs) uses an explicit loopback port without Docker, or creates a private container from the cached digest on a dynamically assigned `127.0.0.1` port. Never pull, elevate, expose a public listener or fall back from a broken configuration. Check `/healthz` and an empty JSON search before retrieval. A test stops there.
+3. Clean up only the operation’s own container on success, error or cancellation, before synthesis. Surface unconfirmed cleanup. Keep actionable French recovery guidance in settings and raw diagnostics out of the composer. Never retry automatically or switch providers.
+4. Render references independently of generation. Reject stale replies and commit only a completed exchange with the confirmed question. Cancellation after retrieval leaves thread-local links only until the draft or thread changes or another send starts. The original draft survives failed and cancelled operations.
+
 ## One-shot web search
 
 At `d17ad82`, retrieval is independent of inference. Codex tools and native Web search stay disabled. [Configuring a trusted local SearXNG instance](../guides/community-local-poc.md#ask-a-web-question) enables the Web action, not automatic searches.

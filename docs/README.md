@@ -2,6 +2,8 @@
 
 ## User guides
 
+- [Integrated Web search](guides/community-local-poc.md#integrated-web-search) — approved modes, setup and privacy; [service lifecycle](architecture/community-models.md#integrated-search-lifecycle) and [acceptance walkthrough](guides/community-validation.md#integrated-web-acceptance).
+
 - [Try the local Community POC](guides/community-local-poc.md) — [model selection](guides/community-local-poc.md#choose-a-model), [Luna selection and disclosure](guides/community-local-poc.md#choose-luna), [appearance settings](guides/community-local-poc.md#appearance-and-accessibility), saved threads, limits and owner feedback.
 - [Use the Library](guides/library-usage.md) — browse and search local Markdown, manage accepted themes, and understand optional Codex suggestions.
 - [Try the Community demo](guides/community-demo.md) — launch the disposable synthetic screen and understand its explicit controls and limits.

@@ -22,7 +22,9 @@ Choose **Nouvelle conversation** to preview the profiles in a French modal dialo
 
 Ollama is the default. [Codex · Luna · Distant](docs/guides/community-local-poc.md#choose-luna) is the optional remote choice in the same model picker. Choosing Luna shows a warning once; each explicit send or continuation then uses the ChatGPT subscription without a per-turn confirmation. The prompt may include recent messages from that thread and is sent to OpenAI over the Internet. Selecting or saving Luna alone sends nothing.
 
-Optional [Web search](docs/guides/community-local-poc.md#ask-a-web-question) requires a trusted local SearXNG instance with JSON enabled. Only **Rechercher sur le Web** sends your public question (up to 1,024 UTF-8 bytes) to SearXNG, which may query multiple external engines even when you choose Ollama. Your selected model (Ollama or Luna) answers from untrusted snippets without thread history. The app does not open the linked pages. If the snippets omit a detail, check the original source yourself.
+The approved [integrated Web search workflow](docs/guides/community-local-poc.md#integrated-web-search) (P5b, not yet integrated) uses the normal **Inner World** launcher. Manual is the default, Assisted is opt-in and Off blocks search, not Luna. Docker and the pinned image are needed only for on-demand hosting, not ordinary chat.
+
+[Current port-based builds](docs/guides/community-local-poc.md#ask-a-web-question) require a trusted local SearXNG instance with JSON enabled. Only **Rechercher sur le Web** sends your public question (up to 1,024 UTF-8 bytes) to SearXNG, which may query multiple external engines even when you choose Ollama. Your selected model (Ollama or Luna) answers from untrusted snippets without thread history. The app does not open the linked pages. If the snippets omit a detail, check the original source yourself.
 
 ## Overview
 
@@ -88,6 +90,8 @@ cargo clippy --locked --all-targets -- -D warnings
 GTK desktop checks require a graphical display and additional Python GI/AT-SPI and D-Bus tools. Their runner is not a network or filesystem sandbox. See [Community validation](docs/guides/community-validation.md) for the available checks and their limits. Default tests do not invoke a real model or establish that the POC is useful to people. The [local POC guide](docs/guides/community-local-poc.md#validation-boundaries) also documents a separately opted-in local-model smoke check.
 
 ## Contributing
+
+Follow the [independent UX review gates](AGENTS.md) before and after UX implementation.
 
 Use synthetic examples for tests and keep personal notes outside the repository. When reporting an issue, include concise reproduction steps, expected and observed behavior, and the relevant version or commit. Distinguish implemented behavior from product goals and verified results. Start with the [documentation index](docs/README.md) and [Community slice decision](docs/adr/0004-community-slices.md).
 
