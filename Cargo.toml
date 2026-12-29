@@ -13,7 +13,7 @@ tempfile="3"
 sha2="0.10"
 gtk={package="gtk4",version="0.7.3",optional=true}
 unicode-width = { version = "0.2", optional = true }
-pulldown-cmark = { version = "0.12", default-features = false, optional = true }
+pulldown-cmark = { version = "0.13", default-features = false, optional = true }
 
 [features]
 default=["desktop"]
