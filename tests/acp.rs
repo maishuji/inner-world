@@ -117,3 +117,131 @@ fn cancellation_is_terminal_even_if_success_arrives_late() {
         Err(Error::Closed)
     );
 }
+
+#[test]
+fn reject_wrong_version_id_and_remote_errors_before_session_setup() {
+    for (bytes, error) in [
+        (
+            response(1, json!({"protocolVersion":2,"agentCapabilities":{}})),
+            Error::Unsupported,
+        ),
+        (
+            response(2, json!({"protocolVersion":1,"agentCapabilities":{}})),
+            Error::InvalidFrame,
+        ),
+        (
+            frame(json!({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"sensitive"}})),
+            Error::Remote,
+        ),
+    ] {
+        let (mut turn, _) = Turn::begin("a", "hello").unwrap();
+        assert_eq!(turn.receive(&bytes), Err(error));
+        assert_eq!(turn.receive(&bytes), Err(Error::Closed));
+    }
+}
+
+#[test]
+fn unexpected_requests_events_or_bad_frames_discard_partial_output() {
+    let done = response(3, json!({"stopReason":"end_turn"}));
+    for bytes in [
+        update("elsewhere", "agent_message_chunk", "foreign"),
+        update("fresh", "tool_call", ""),
+        update("fresh", "config_option_update", ""),
+        frame(json!({"jsonrpc":"2.0","id":88,"method":"session/request_permission","params":{}})),
+        response(3, json!({"stopReason":"max_tokens"})),
+        frame(json!({"jsonrpc":"2.0","id":3,"error":{},"result":{"stopReason":"end_turn"}})),
+        [done.clone(), done.clone()].concat(),
+        done[..done.len() - 1].to_vec(),
+        vec![0xff, 10],
+        vec![32; 65537],
+    ] {
+        let mut turn = prompting("a");
+        turn.receive(&update("fresh", "agent_message_chunk", "partial"))
+            .unwrap();
+        assert!(turn.receive(&bytes).is_err());
+        assert_eq!(turn.receive(&done), Err(Error::Closed));
+    }
+}
+
+#[test]
+fn enforce_utf8_byte_limits_and_reject_empty_or_nul_text() {
+    for invalid in [" ", "hi\0", &"é".repeat(8193)] {
+        assert!(Turn::begin("a", invalid).is_err());
+    }
+    let done = response(3, json!({"stopReason":"end_turn"}));
+    assert!(prompting("a").receive(&done).is_err());
+    let mut turn = prompting("a");
+    let full = "é".repeat(2048);
+    turn.receive(&update("fresh", "agent_message_chunk", &full))
+        .unwrap();
+    assert_eq!(
+        turn.receive(&update("fresh", "agent_message_chunk", "!")),
+        Err(Error::Limit)
+    );
+    let mut turn = prompting("a");
+    turn.receive(&update("fresh", "agent_message_chunk", &full))
+        .unwrap();
+    assert_eq!(turn.receive(&done), Ok(Step::Complete(full)));
+}
+
+#[test]
+fn positional_session_data_never_releases_the_prompt() {
+    for result in [
+        json!(["fresh", [["model", "select", "a"]]]),
+        json!({"sessionId":"fresh","configOptions":[["model","select","a"]]}),
+    ] {
+        let mut turn = initialized("a");
+        assert_eq!(turn.receive(&response(2, result)), Err(Error::InvalidFrame));
+        assert_eq!(
+            turn.receive(&response(
+                2,
+                json!({"sessionId":"fresh","configOptions":[option("a")]})
+            )),
+            Err(Error::Closed)
+        );
+    }
+}
+
+#[test]
+fn positional_notifications_cannot_contribute_text() {
+    for event in [
+        json!([
+            "2.0",
+            "session/update",
+            ["fresh", ["agent_message_chunk", ["text", "injected"]]]
+        ]),
+        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fresh","update":{"sessionUpdate":"agent_message_chunk","content":["text","injected"]}}}),
+    ] {
+        let mut turn = prompting("a");
+        assert_eq!(turn.receive(&frame(event)), Err(Error::InvalidFrame));
+        assert_eq!(
+            turn.receive(&response(3, json!({"stopReason":"end_turn"}))),
+            Err(Error::Closed)
+        );
+    }
+}
+
+#[test]
+fn explicit_null_error_is_not_a_valid_success() {
+    let mut turn = prompting("a");
+    turn.receive(&update("fresh", "agent_message_chunk", "partial"))
+        .unwrap();
+    let mixed =
+        frame(json!({"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"},"error":null}));
+    assert_eq!(turn.receive(&mixed), Err(Error::InvalidFrame));
+    assert_eq!(
+        turn.receive(&response(3, json!({"stopReason":"end_turn"}))),
+        Err(Error::Closed)
+    );
+}
+
+#[test]
+fn non_displayed_thoughts_also_consume_the_turn_budget() {
+    let mut turn = prompting("a");
+    let chunk = update("fresh", "agent_thought_chunk", &"x".repeat(60_000));
+    for _ in 0..17 {
+        assert_eq!(turn.receive(&chunk), Ok(Step::Wait));
+    }
+    assert_eq!(turn.receive(&chunk), Err(Error::Limit));
+    assert_eq!(turn.receive(&chunk), Err(Error::Closed));
+}
