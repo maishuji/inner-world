@@ -33,6 +33,8 @@ A previous standalone experiment used Codex CLI 0.173.0 with ChatGPT authenticat
 - [Local Community storage](../adr/0005-community-memory.md)
 - [Community bubble styling](../adr/0006-community-bubbles.md)
 - [Persona model selection and remote disclosure](../adr/0007-persona-model-selection.md)
+- [Shared ACP client (proposed)](../adr/0008-acp-client.md)
+- [ACP provider qualification (proposed)](../adr/0009-acp-provider-boundary.md)
 
 ## Library implementation and validation
 
