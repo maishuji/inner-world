@@ -12,6 +12,7 @@
 
 ## Product requirements
 
+- [ACP model connections](prd/acp-model-connections.md) — proposed subscription pilot, disclosure and acceptance checks.
 - [POC: find a previous discussion](prd/poc.md) — experiment and acceptance scenario.
 - [Library and themes](prd/library-and-themes.md) — proposed topic search, chronology and statistics.
 - [Inner World community](prd/community.md) — requirements and synthetic implementation checkpoints for threads, introductions, consent and block rules.
@@ -23,6 +24,7 @@
 
 ## Architecture and decisions
 
+- [Shared ACP client](adr/0008-acp-client.md) and [provider qualification](adr/0009-acp-provider-boundary.md) — proposed protocol and isolation boundaries.
 - [Architecture and decisions](architecture/poc.md) — Library implementation, restrictions, validation evidence and ADR index.
 - [Community model routing](architecture/community-models.md) — Ollama and Codex Luna routes, selection rules, disclosure and acceptance tests.
 - [Persona model selection](adr/0007-persona-model-selection.md) — accepted design for persistent persona preferences, temporary thread overrides and the warning when selecting Luna.
